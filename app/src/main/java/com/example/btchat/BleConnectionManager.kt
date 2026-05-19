@@ -151,7 +151,8 @@ class BleConnectionManager(
             value: ByteArray
         ) {
             if (characteristic.uuid == CHARACTERISTIC_UUID) {
-                onMessageReceived?.invoke(String(value, Charsets.UTF_8))
+                processIncomingPacket(value, device)
+
                 if (responseNeeded) {
                     @SuppressLint("MissingPermission")
                     bluetoothGattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
@@ -245,7 +246,7 @@ class BleConnectionManager(
             value: ByteArray
         ) {
             if (characteristic.uuid == CHARACTERISTIC_UUID) {
-                onMessageReceived?.invoke(String(value, Charsets.UTF_8))
+                processIncomingPacket(value, gatt.device)
             }
         }
 
@@ -257,7 +258,10 @@ class BleConnectionManager(
         ) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                 if (characteristic.uuid == CHARACTERISTIC_UUID) {
-                    onMessageReceived?.invoke(String(characteristic.value, Charsets.UTF_8))
+                    val valueBytes = characteristic.value
+                    if (valueBytes != null) {
+                        processIncomingPacket(valueBytes, gatt.device)
+                    }
                 }
             }
         }
@@ -314,5 +318,61 @@ class BleConnectionManager(
         connectedServers.values.forEach { it.close() }
         connectedServers.clear()
         connectedClients.clear()
+    }
+
+    // MULTI-HOP ROUTING LOGIC
+    private fun processIncomingPacket(data: ByteArray, senderDevice: BluetoothDevice) {
+        val packet = MeshPacket.fromByteArray(data) ?: return
+
+        if (processedMessageIds.containsKey(packet.messageId)) return
+        processedMessageIds[packet.messageId] = true
+
+        if (packet.targetId == "BROADCAST" || packet.targetId == nodeId) {
+            if (packet.originId != nodeId) {
+                onMessageReceived?.invoke(packet.payload)
+            }
+        }
+
+        if (packet.ttl > 1) {
+            packet.ttl -= 1
+            forwardPacket(packet, senderDevice)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun forwardPacket(packet: MeshPacket, excludeDevice: BluetoothDevice) {
+        val payloadBytes = packet.toByteArray()
+
+        connectedServers.values.forEach { gatt ->
+            if (gatt.device.address != excludeDevice.address) {
+                val characteristic = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID)
+                if (characteristic != null) {
+                    characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        gatt.writeCharacteristic(characteristic, payloadBytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        characteristic.value = payloadBytes
+                        @Suppress("DEPRECATION")
+                        gatt.writeCharacteristic(characteristic)
+                    }
+                }
+            }
+        }
+
+        val serverCharacteristic = bluetoothGattServer?.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID)
+        if (serverCharacteristic != null) {
+            connectedClients.forEach { client ->
+                if (client.address != excludeDevice.address) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false, payloadBytes)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        serverCharacteristic.value = payloadBytes
+                        bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false)
+                    }
+                }
+            }
+        }
     }
 }
