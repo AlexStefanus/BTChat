@@ -37,6 +37,13 @@ class BleConnectionManager(
     private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
     // STATE VARIABLES
+    val nodeId: String = UUID.randomUUID().toString()
+    private val processedMessageIds = object : LinkedHashMap<String, Boolean>(100, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean {
+            return size > 100
+        }
+    }
+
     private var bluetoothGattServer: BluetoothGattServer? = null
     private val connectedClients = mutableSetOf<BluetoothDevice>()
     private val connectedServers = mutableMapOf<String, BluetoothGatt>()
@@ -259,17 +266,25 @@ class BleConnectionManager(
     // COMMUNICATION LOGIC
     @SuppressLint("MissingPermission")
     fun sendMessage(message: String) {
-        val payload = message.toByteArray(Charsets.UTF_8)
+        val packet = MeshPacket(
+            originId = nodeId,
+            targetId = "BROADCAST",
+            ttl = 3,
+            payload = message
+        )
+
+        val payloadBytes = packet.toByteArray()
+        processedMessageIds[packet.messageId] = true
 
         connectedServers.values.forEach { gatt ->
             val characteristic = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID)
             if (characteristic != null) {
                 characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    gatt.writeCharacteristic(characteristic, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                    gatt.writeCharacteristic(characteristic, payloadBytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
                 } else {
                     @Suppress("DEPRECATION")
-                    characteristic.value = payload
+                    characteristic.value = payloadBytes
                     @Suppress("DEPRECATION")
                     gatt.writeCharacteristic(characteristic)
                 }
@@ -280,10 +295,10 @@ class BleConnectionManager(
         if (serverCharacteristic != null) {
             connectedClients.forEach { client ->
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false, payload)
+                    bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false, payloadBytes)
                 } else {
                     @Suppress("DEPRECATION")
-                    serverCharacteristic.value = payload
+                    serverCharacteristic.value = payloadBytes
                     bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false)
                 }
             }
