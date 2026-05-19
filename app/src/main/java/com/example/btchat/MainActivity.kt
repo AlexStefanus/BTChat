@@ -174,7 +174,11 @@ class MainActivity : ComponentActivity() {
     // SERVICE CONTROL LOGIC
     private fun startAndBindMeshService() {
         val serviceIntent = Intent(this, MeshService::class.java)
-        startService(serviceIntent)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(serviceIntent)
+        } else {
+            startService(serviceIntent)
+        }
         bindService(serviceIntent, connection, Context.BIND_AUTO_CREATE)
     }
 }
