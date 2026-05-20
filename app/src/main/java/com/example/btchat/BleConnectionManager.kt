@@ -26,37 +26,39 @@ import android.os.Looper
 import android.os.ParcelUuid
 import java.util.UUID
 
+@Suppress("DEPRECATION")
 class BleConnectionManager(
     private val context: Context,
     private val bluetoothAdapter: BluetoothAdapter?
 ) {
 
-    // CONSTANTS
+    // CONSTANTS SECTION
     val SERVICE_UUID: UUID = UUID.fromString("8ce255c0-200a-11e0-ac64-0800200c9a66")
     val CHARACTERISTIC_UUID: UUID = UUID.fromString("8ce255c0-200a-11e0-ac64-0800200c9a67")
     private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     private val MAX_CONNECTIONS = 4
+    private val RECONNECT_DELAY_MS = 5000L
+    private val MAX_PAYLOAD_LENGTH = 150 // Diperbesar karena tidak ada overhead enkripsi
 
-    // STATE VARIABLES
+    // STATE VARIABLES SECTION
     val nodeId: String = UUID.randomUUID().toString()
-    private val processedMessageIds = object : LinkedHashMap<String, Boolean>(100, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean {
-            return size > 100
-        }
-    }
+    private val messageAssembler = MessageAssembler()
 
     private var bluetoothGattServer: BluetoothGattServer? = null
     private val connectedClients = mutableSetOf<BluetoothDevice>()
     private val connectedServers = mutableMapOf<String, BluetoothGatt>()
-    private val bluetoothLeScanner = bluetoothAdapter?.bluetoothLeScanner
-    private val bluetoothLeAdvertiser = bluetoothAdapter?.bluetoothLeAdvertiser
+    private val pendingConnections = mutableSetOf<String>()
+    private val bluetoothLeScanner get() = bluetoothAdapter?.bluetoothLeScanner
+    private val bluetoothLeAdvertiser get() = bluetoothAdapter?.bluetoothLeAdvertiser
+    private val reconnectHandler = Handler(Looper.getMainLooper())
+    private val attemptingReconnect = mutableSetOf<String>()
 
-    // CALLBACKS INTERFACE
+    // CALLBACKS INTERFACE SECTION
     var onDeviceFound: ((BluetoothDevice) -> Unit)? = null
     var onMessageReceived: ((String) -> Unit)? = null
     var onConnectionStateChanged: ((Boolean, String) -> Unit)? = null
 
-    // BLE ADVERTISING LOGIC
+    // BLE ADVERTISING LOGIC SECTION
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {}
         override fun onStartFailure(errorCode: Int) {}
@@ -84,7 +86,7 @@ class BleConnectionManager(
         bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
     }
 
-    // BLE SCANNER LOGIC
+    // BLE SCANNER LOGIC SECTION
     private val scanCallback = object : ScanCallback() {
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -111,7 +113,7 @@ class BleConnectionManager(
         bluetoothLeScanner?.stopScan(scanCallback)
     }
 
-    // GATT SERVER LOGIC
+    // GATT SERVER LOGIC SECTION
     @SuppressLint("MissingPermission")
     fun startServer(bluetoothManager: BluetoothManager) {
         bluetoothGattServer = bluetoothManager.openGattServer(context, gattServerCallback)
@@ -146,17 +148,7 @@ class BleConnectionManager(
 
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
-                if (connectedClients.size + connectedServers.size >= MAX_CONNECTIONS) {
-                    return
-                }
-                connectedClients.add(device)
-                onConnectionStateChanged?.invoke(true, device.address)
-                if (connectedClients.size + connectedServers.size >= MAX_CONNECTIONS) {
-                    stopScanning()
-                    stopAdvertising()
-                }
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+            if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 val wasFull = connectedClients.size + connectedServers.size >= MAX_CONNECTIONS
                 connectedClients.remove(device)
                 onConnectionStateChanged?.invoke(false, device.address)
@@ -204,7 +196,11 @@ class BleConnectionManager(
                 if (!connectedClients.contains(device)) {
                     if (connectedClients.size + connectedServers.size >= MAX_CONNECTIONS) return
                     connectedClients.add(device)
-                    onConnectionStateChanged?.invoke(true, device.address)
+
+                    Handler(Looper.getMainLooper()).post {
+                        onConnectionStateChanged?.invoke(true, device.address)
+                    }
+
                     if (connectedClients.size + connectedServers.size >= MAX_CONNECTIONS) {
                         stopScanning()
                         stopAdvertising()
@@ -214,35 +210,49 @@ class BleConnectionManager(
         }
     }
 
-    // GATT CLIENT LOGIC
+    // GATT CLIENT LOGIC SECTION
     @SuppressLint("MissingPermission")
     fun connectToDevice(device: BluetoothDevice) {
-        if (connectedServers.containsKey(device.address)) {
-            onConnectionStateChanged?.invoke(true, device.address)
+        val address = device.address
+        if (connectedServers.containsKey(address) || pendingConnections.contains(address)) {
+            if (connectedServers.containsKey(address)) {
+                onConnectionStateChanged?.invoke(true, address)
+            }
             return
         }
         if (connectedServers.size + connectedClients.size >= MAX_CONNECTIONS) {
             return
         }
-        val gatt = device.connectGatt(context, false, gattClientCallback)
-        connectedServers[device.address] = gatt
-        if (connectedServers.size + connectedClients.size >= MAX_CONNECTIONS) {
-            stopScanning()
-            stopAdvertising()
-        }
+        pendingConnections.add(address)
+        device.connectGatt(context, false, gattClientCallback)
     }
 
     private val gattClientCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            val address = gatt.device.address
             if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
-                onConnectionStateChanged?.invoke(true, gatt.device.address)
+                attemptingReconnect.remove(address)
                 gatt.requestMtu(512)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                pendingConnections.remove(address)
+                val wasConnected = connectedServers.containsKey(address)
                 val wasFull = connectedClients.size + connectedServers.size >= MAX_CONNECTIONS
-                onConnectionStateChanged?.invoke(false, gatt.device.address)
-                connectedServers.remove(gatt.device.address)
+
+                onConnectionStateChanged?.invoke(false, address)
+                connectedServers.remove(address)
                 gatt.close()
+
+                if (wasConnected && !attemptingReconnect.contains(address) && (connectedClients.size + connectedServers.size < MAX_CONNECTIONS)) {
+                    attemptingReconnect.add(address)
+                    reconnectHandler.postDelayed({
+                        attemptingReconnect.remove(address)
+                        if (connectedClients.size + connectedServers.size < MAX_CONNECTIONS) {
+                            connectToDevice(gatt.device)
+                        }
+                    }, RECONNECT_DELAY_MS)
+                }
+
                 if (wasFull && connectedClients.size + connectedServers.size < MAX_CONNECTIONS) {
                     startScanning()
                     startAdvertising()
@@ -271,9 +281,7 @@ class BleConnectionManager(
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
                         } else {
-                            @Suppress("DEPRECATION")
                             descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                            @Suppress("DEPRECATION")
                             gatt.writeDescriptor(descriptor)
                         }
                     }
@@ -295,6 +303,22 @@ class BleConnectionManager(
             status: Int
         ) {
             super.onDescriptorWrite(gatt, descriptor, status)
+            val address = gatt.device.address
+            if (status == BluetoothGatt.GATT_SUCCESS && descriptor.uuid == CCCD_UUID) {
+                pendingConnections.remove(address)
+                if (!connectedServers.containsKey(address)) {
+                    connectedServers[address] = gatt
+
+                    Handler(Looper.getMainLooper()).post {
+                        onConnectionStateChanged?.invoke(true, address)
+                    }
+
+                    if (connectedServers.size + connectedClients.size >= MAX_CONNECTIONS) {
+                        stopScanning()
+                        stopAdvertising()
+                    }
+                }
+            }
         }
 
         override fun onCharacteristicChanged(
@@ -307,7 +331,6 @@ class BleConnectionManager(
             }
         }
 
-        @Suppress("DEPRECATION")
         @Deprecated("Deprecated in Java")
         override fun onCharacteristicChanged(
             gatt: BluetoothGatt,
@@ -324,19 +347,34 @@ class BleConnectionManager(
         }
     }
 
-    // COMMUNICATION LOGIC
+    // COMMUNICATION LOGIC SECTION
     @SuppressLint("MissingPermission")
     fun sendMessage(message: String) {
-        val packet = MeshPacket(
-            originId = nodeId,
-            targetId = "BROADCAST",
-            ttl = 3,
-            payload = message
-        )
+        val chunks = message.chunked(MAX_PAYLOAD_LENGTH)
+        val messageId = UUID.randomUUID().toString()
+        val totalChunks = chunks.size
 
-        val payloadBytes = packet.toByteArray()
-        processedMessageIds[packet.messageId] = true
+        chunks.forEachIndexed { index, chunkPayload ->
+            val packet = MeshPacket(
+                messageId = messageId,
+                originId = nodeId,
+                targetId = "BROADCAST",
+                ttl = 3,
+                chunkIndex = index,
+                totalChunks = totalChunks,
+                payload = chunkPayload
+            )
 
+            messageAssembler.processIncomingChunk(packet)
+
+            Handler(Looper.getMainLooper()).postDelayed({
+                broadcastBytes(packet.toByteArray())
+            }, (index * 60).toLong())
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun broadcastBytes(payloadBytes: ByteArray) {
         connectedServers.values.forEach { gatt ->
             val characteristic = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID)
             if (characteristic != null) {
@@ -345,9 +383,7 @@ class BleConnectionManager(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         gatt.writeCharacteristic(characteristic, payloadBytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
                     } else {
-                        @Suppress("DEPRECATION")
                         characteristic.value = payloadBytes
-                        @Suppress("DEPRECATION")
                         gatt.writeCharacteristic(characteristic)
                     }
                 } catch (e: Exception) {
@@ -363,7 +399,6 @@ class BleConnectionManager(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false, payloadBytes)
                     } else {
-                        @Suppress("DEPRECATION")
                         serverCharacteristic.value = payloadBytes
                         bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false)
                     }
@@ -374,27 +409,19 @@ class BleConnectionManager(
         }
     }
 
-    // CLEANUP LOGIC
-    @SuppressLint("MissingPermission")
-    fun stopAll() {
-        stopScanning()
-        bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
-        bluetoothGattServer?.close()
-        connectedServers.values.forEach { it.close() }
-        connectedServers.clear()
-        connectedClients.clear()
-    }
-
-    // MULTI-HOP ROUTING LOGIC
+    // MULTI-HOP ROUTING LOGIC SECTION
     private fun processIncomingPacket(data: ByteArray, senderDevice: BluetoothDevice) {
         val packet = MeshPacket.fromByteArray(data) ?: return
 
-        if (processedMessageIds.containsKey(packet.messageId)) return
-        processedMessageIds[packet.messageId] = true
+        if (messageAssembler.isAlreadyProcessed(packet.messageId)) return
 
-        if (packet.targetId == "BROADCAST" || packet.targetId == nodeId) {
-            if (packet.originId != nodeId) {
-                onMessageReceived?.invoke(packet.payload)
+        val fullPayload = messageAssembler.processIncomingChunk(packet)
+
+        if (fullPayload != null) {
+            if (packet.targetId == "BROADCAST" || packet.targetId == nodeId) {
+                if (packet.originId != nodeId) {
+                    onMessageReceived?.invoke(fullPayload)
+                }
             }
         }
 
@@ -416,9 +443,7 @@ class BleConnectionManager(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         gatt.writeCharacteristic(characteristic, payloadBytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
                     } else {
-                        @Suppress("DEPRECATION")
                         characteristic.value = payloadBytes
-                        @Suppress("DEPRECATION")
                         gatt.writeCharacteristic(characteristic)
                     }
                 }
@@ -432,12 +457,25 @@ class BleConnectionManager(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false, payloadBytes)
                     } else {
-                        @Suppress("DEPRECATION")
                         serverCharacteristic.value = payloadBytes
                         bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false)
                     }
                 }
             }
         }
+    }
+
+    // CLEANUP LOGIC SECTION
+    @SuppressLint("MissingPermission")
+    fun stopAll() {
+        stopScanning()
+        bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
+        bluetoothGattServer?.close()
+        reconnectHandler.removeCallbacksAndMessages(null)
+        attemptingReconnect.clear()
+        pendingConnections.clear()
+        connectedServers.values.forEach { it.close() }
+        connectedServers.clear()
+        connectedClients.clear()
     }
 }

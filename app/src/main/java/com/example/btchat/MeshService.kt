@@ -4,10 +4,13 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -28,10 +31,27 @@ class MeshService : Service() {
     private lateinit var bleConnectionManager: BleConnectionManager
     private lateinit var messageDao: MessageDao
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private var uiMessageCallback: ((String) -> Unit)? = null
     private val binder = LocalBinder()
     private val channelId = "BTChatMeshChannel"
     private val notificationId = 1
+
+    // BROADCAST RECEIVER SECTION
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                when (state) {
+                    BluetoothAdapter.STATE_OFF -> {
+                        bleConnectionManager.stopAll()
+                    }
+                    BluetoothAdapter.STATE_ON -> {
+                        val bluetoothManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+                        bleConnectionManager.startServer(bluetoothManager)
+                    }
+                }
+            }
+        }
+    }
 
     // BINDER COMPONENT
     inner class LocalBinder : Binder() {
@@ -41,51 +61,54 @@ class MeshService : Service() {
     // LIFECYCLE
     override fun onCreate() {
         super.onCreate()
-
-        createNotificationChannel()
-        startForeground(notificationId, createNotification())
-
         val database = AppDatabase.getDatabase(this)
         messageDao = database.messageDao()
 
         val bluetoothManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         bleConnectionManager = BleConnectionManager(this, bluetoothManager.adapter)
-        bleConnectionManager.startServer(bluetoothManager)
 
-        bleConnectionManager.onMessageReceived = { message ->
+        // PENAMBAHAN LOGIKA: Mencegat pesan masuk dan menyimpannya ke Database
+        bleConnectionManager.onMessageReceived = { payload ->
             val incomingMessage = MessageEntity(
                 messageId = UUID.randomUUID().toString(),
                 senderId = "RemoteNode",
                 isFromMe = false,
-                payload = message,
+                payload = payload,
                 timestamp = System.currentTimeMillis()
             )
             serviceScope.launch {
                 messageDao.insertMessage(incomingMessage)
             }
-            uiMessageCallback?.invoke(message)
         }
+
+        bleConnectionManager.startServer(bluetoothManager)
+
+        createNotificationChannel()
+        startForeground(notificationId, createNotification())
+
+        registerReceiver(bluetoothStateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        return START_STICKY
+    override fun onDestroy() {
+        super.onDestroy()
+        unregisterReceiver(bluetoothStateReceiver)
+        bleConnectionManager.stopAll()
     }
 
     override fun onBind(intent: Intent?): IBinder {
         return binder
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        bleConnectionManager.stopAll()
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        return START_STICKY
     }
 
-    // NOTIFICATION LOGIC
+    // NOTIFICATION SECTION
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 channelId,
-                "BTChat Mesh Network",
+                "Mesh Network Service",
                 NotificationManager.IMPORTANCE_LOW
             )
             val manager = getSystemService(NotificationManager::class.java)
@@ -131,11 +154,10 @@ class MeshService : Service() {
 
     fun setCallbacks(
         onDeviceFound: (BluetoothDevice) -> Unit,
-        onMessageReceived: (String) -> Unit,
         onConnectionStateChanged: (Boolean, String) -> Unit
     ) {
+        // Callback onMessageReceived dihapus dari sini agar tidak menimpa instruksi database
         bleConnectionManager.onDeviceFound = onDeviceFound
         bleConnectionManager.onConnectionStateChanged = onConnectionStateChanged
-        this.uiMessageCallback = onMessageReceived
     }
 }

@@ -2,7 +2,6 @@ package com.example.btchat
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothDevice
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -14,8 +13,8 @@ import android.os.IBinder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,9 +29,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -41,38 +40,17 @@ import androidx.core.content.ContextCompat
 class MainActivity : ComponentActivity() {
 
     // STATE VARIABLES
-    private var isBound = mutableStateOf(false)
-    private var meshService: MeshService? = null
-    private val discoveredDevices = mutableStateListOf<BluetoothDevice>()
-    private var isConnected = mutableStateOf(false)
-    private var messageInput = mutableStateOf("")
+    private val viewModel: MeshViewModel by viewModels()
 
     // SERVICE CONNECTION
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(className: ComponentName, service: IBinder) {
             val binder = service as MeshService.LocalBinder
-            meshService = binder.getService()
-            isBound.value = true
-
-            meshService?.setCallbacks(
-                onDeviceFound = { device ->
-                    runOnUiThread {
-                        val exists = discoveredDevices.any { it.address == device.address }
-                        if (!exists) discoveredDevices.add(device)
-                    }
-                },
-                onMessageReceived = {},
-                onConnectionStateChanged = { connected, _ ->
-                    runOnUiThread {
-                        isConnected.value = connected
-                    }
-                }
-            )
+            viewModel.setService(binder.getService())
         }
 
         override fun onServiceDisconnected(arg0: ComponentName) {
-            isBound.value = false
-            meshService = null
+            viewModel.setService(null)
         }
     }
 
@@ -81,11 +59,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         setContent {
-            val messagesState = remember(isBound.value) {
-                meshService?.getAllMessages()
-            }?.collectAsState(initial = emptyList())
-
-            val messages = messagesState?.value ?: emptyList()
+            val uiState by viewModel.uiState.collectAsState()
+            val messages by viewModel.messages.collectAsState()
+            var messageInput by remember { mutableStateOf("") }
 
             Column(
                 modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -93,22 +69,22 @@ class MainActivity : ComponentActivity() {
             ) {
                 Text(text = "BTChat Mesh Node", modifier = Modifier.padding(bottom = 16.dp))
 
-                if (!isBound.value) {
+                if (!uiState.isServiceBound) {
                     Text("Menunggu Izin & Service...")
-                } else if (!isConnected.value) {
-                    Button(onClick = { meshService?.startScanning() }) {
+                } else if (!uiState.isConnected) {
+                    Button(onClick = { viewModel.startScanning() }) {
                         Text("Pindai Perangkat BLE")
                     }
                     Spacer(modifier = Modifier.height(16.dp))
                     LazyColumn {
-                        items(discoveredDevices) { device ->
+                        items(uiState.discoveredDevices) { device ->
                             @SuppressLint("MissingPermission")
                             val deviceName = device.name ?: "Unknown BLE Device"
                             Text(
                                 text = "$deviceName\n${device.address}",
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { meshService?.connectToDevice(device) }
+                                    .clickable { viewModel.connectToDevice(device) }
                                     .padding(16.dp)
                             )
                         }
@@ -122,16 +98,15 @@ class MainActivity : ComponentActivity() {
                     }
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         OutlinedTextField(
-                            value = messageInput.value,
-                            onValueChange = { messageInput.value = it },
+                            value = messageInput,
+                            onValueChange = { messageInput = it },
                             modifier = Modifier.weight(1f)
                         )
                         Button(
                             onClick = {
-                                val msg = messageInput.value
-                                if (msg.isNotBlank()) {
-                                    meshService?.sendMessage(msg)
-                                    messageInput.value = ""
+                                if (messageInput.isNotBlank()) {
+                                    viewModel.sendMessage(messageInput)
+                                    messageInput = ""
                                 }
                             },
                             modifier = Modifier.padding(start = 8.dp)
@@ -147,9 +122,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        if (isBound.value) {
+        try {
             unbindService(connection)
-            isBound.value = false
+        } catch (e: Exception) {
+            e.printStackTrace()
         }
     }
 
@@ -160,8 +136,6 @@ class MainActivity : ComponentActivity() {
         val allGranted = permissions.entries.all { it.value }
         if (allGranted) {
             startAndBindMeshService()
-        } else {
-            isBound.value = false
         }
     }
 
