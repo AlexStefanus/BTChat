@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -27,11 +28,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 
 class MainActivity : ComponentActivity() {
 
@@ -40,7 +45,6 @@ class MainActivity : ComponentActivity() {
     private var meshService: MeshService? = null
     private val discoveredDevices = mutableStateListOf<BluetoothDevice>()
     private var isConnected = mutableStateOf(false)
-    private val chatMessages = mutableStateListOf<String>()
     private var messageInput = mutableStateOf("")
 
     // SERVICE CONNECTION
@@ -57,11 +61,7 @@ class MainActivity : ComponentActivity() {
                         if (!exists) discoveredDevices.add(device)
                     }
                 },
-                onMessageReceived = { message ->
-                    runOnUiThread {
-                        chatMessages.add("Dia: $message")
-                    }
-                },
+                onMessageReceived = {},
                 onConnectionStateChanged = { connected, _ ->
                     runOnUiThread {
                         isConnected.value = connected
@@ -76,20 +76,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // PERMISSION LAUNCHER
-    private val requestPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        if (permissions.entries.all { it.value }) {
-            startAndBindMeshService()
-        }
-    }
-
     // LIFECYCLE
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         setContent {
+            val messagesState = remember(isBound.value) {
+                meshService?.getAllMessages()
+            }?.collectAsState(initial = emptyList())
+
+            val messages = messagesState?.value ?: emptyList()
+
             Column(
                 modifier = Modifier.fillMaxSize().padding(16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
@@ -111,15 +108,16 @@ class MainActivity : ComponentActivity() {
                                 text = "$deviceName\n${device.address}",
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(8.dp)
                                     .clickable { meshService?.connectToDevice(device) }
+                                    .padding(16.dp)
                             )
                         }
                     }
                 } else {
                     LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        items(chatMessages) { msg ->
-                            Text(text = msg, modifier = Modifier.padding(vertical = 4.dp))
+                        items(messages) { msg ->
+                            val prefix = if (msg.isFromMe) "Saya: " else "Dia: "
+                            Text(text = "$prefix${msg.payload}", modifier = Modifier.padding(vertical = 4.dp))
                         }
                     }
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -131,9 +129,10 @@ class MainActivity : ComponentActivity() {
                         Button(
                             onClick = {
                                 val msg = messageInput.value
-                                meshService?.sendMessage(msg)
-                                chatMessages.add("Saya: $msg")
-                                messageInput.value = ""
+                                if (msg.isNotBlank()) {
+                                    meshService?.sendMessage(msg)
+                                    messageInput.value = ""
+                                }
                             },
                             modifier = Modifier.padding(start = 8.dp)
                         ) {
@@ -154,21 +153,42 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // PERMISSION LOGIC
-    private fun requestBluetoothPermissions() {
-        val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(
-                Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_ADVERTISE,
-                Manifest.permission.ACCESS_FINE_LOCATION
-            )
+    // PERMISSIONS SECTION
+    private val requestPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val allGranted = permissions.entries.all { it.value }
+        if (allGranted) {
+            startAndBindMeshService()
         } else {
-            arrayOf(
-                Manifest.permission.ACCESS_FINE_LOCATION
-            )
+            isBound.value = false
         }
-        requestPermissionLauncher.launch(permissions)
+    }
+
+    private fun requestBluetoothPermissions() {
+        val permissionsToRequest = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION
+        )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            permissionsToRequest.add(Manifest.permission.BLUETOOTH_SCAN)
+            permissionsToRequest.add(Manifest.permission.BLUETOOTH_CONNECT)
+            permissionsToRequest.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissionsToRequest.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        val missingPermissions = permissionsToRequest.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+
+        if (missingPermissions.isEmpty()) {
+            startAndBindMeshService()
+        } else {
+            requestPermissionLauncher.launch(missingPermissions.toTypedArray())
+        }
     }
 
     // SERVICE CONTROL LOGIC

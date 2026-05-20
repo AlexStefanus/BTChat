@@ -111,8 +111,12 @@ class BleConnectionManager(
         val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
         val characteristic = BluetoothGattCharacteristic(
             CHARACTERISTIC_UUID,
-            BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-            BluetoothGattCharacteristic.PERMISSION_READ or BluetoothGattCharacteristic.PERMISSION_WRITE
+            BluetoothGattCharacteristic.PROPERTY_READ or
+                    BluetoothGattCharacteristic.PROPERTY_WRITE or
+                    BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or
+                    BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PERMISSION_READ or
+                    BluetoothGattCharacteristic.PERMISSION_WRITE
         )
 
         val cccdDescriptor = BluetoothGattDescriptor(
@@ -121,6 +125,7 @@ class BleConnectionManager(
         )
         characteristic.addDescriptor(cccdDescriptor)
 
+        service.addCharacteristic(characteristic)
         bluetoothGattServer?.addService(service)
     }
 
@@ -174,6 +179,11 @@ class BleConnectionManager(
                     @SuppressLint("MissingPermission")
                     bluetoothGattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
                 }
+
+                if (!connectedClients.contains(device)) {
+                    connectedClients.add(device)
+                    onConnectionStateChanged?.invoke(true, device.address)
+                }
             }
         }
     }
@@ -181,7 +191,10 @@ class BleConnectionManager(
     // GATT CLIENT LOGIC
     @SuppressLint("MissingPermission")
     fun connectToDevice(device: BluetoothDevice) {
-        if (connectedServers.containsKey(device.address)) return
+        if (connectedServers.containsKey(device.address)) {
+            onConnectionStateChanged?.invoke(true, device.address)
+            return
+        }
         val gatt = device.connectGatt(context, false, gattClientCallback)
         connectedServers[device.address] = gatt
     }
@@ -191,15 +204,21 @@ class BleConnectionManager(
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
                 onConnectionStateChanged?.invoke(true, gatt.device.address)
-
-                Handler(Looper.getMainLooper()).postDelayed({
-                    @SuppressLint("MissingPermission")
-                    gatt.discoverServices()
-                }, 600)
+                gatt.requestMtu(512)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 onConnectionStateChanged?.invoke(false, gatt.device.address)
                 connectedServers.remove(gatt.device.address)
                 gatt.close()
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            super.onMtuChanged(gatt, mtu, status)
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                Handler(Looper.getMainLooper()).postDelayed({
+                    gatt.discoverServices()
+                }, 600)
             }
         }
 
@@ -284,13 +303,17 @@ class BleConnectionManager(
             val characteristic = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID)
             if (characteristic != null) {
                 characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    gatt.writeCharacteristic(characteristic, payloadBytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
-                } else {
-                    @Suppress("DEPRECATION")
-                    characteristic.value = payloadBytes
-                    @Suppress("DEPRECATION")
-                    gatt.writeCharacteristic(characteristic)
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        gatt.writeCharacteristic(characteristic, payloadBytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        characteristic.value = payloadBytes
+                        @Suppress("DEPRECATION")
+                        gatt.writeCharacteristic(characteristic)
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
                 }
             }
         }
@@ -298,12 +321,16 @@ class BleConnectionManager(
         val serverCharacteristic = bluetoothGattServer?.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID)
         if (serverCharacteristic != null) {
             connectedClients.forEach { client ->
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false, payloadBytes)
-                } else {
-                    @Suppress("DEPRECATION")
-                    serverCharacteristic.value = payloadBytes
-                    bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false)
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false, payloadBytes)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        serverCharacteristic.value = payloadBytes
+                        bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false)
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
                 }
             }
         }

@@ -12,11 +12,23 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.example.btchat.data.AppDatabase
+import com.example.btchat.data.MessageDao
+import com.example.btchat.data.MessageEntity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
+import java.util.UUID
 
 class MeshService : Service() {
 
     // STATE VARIABLES
     private lateinit var bleConnectionManager: BleConnectionManager
+    private lateinit var messageDao: MessageDao
+    private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var uiMessageCallback: ((String) -> Unit)? = null
     private val binder = LocalBinder()
     private val channelId = "BTChatMeshChannel"
     private val notificationId = 1
@@ -33,9 +45,26 @@ class MeshService : Service() {
         createNotificationChannel()
         startForeground(notificationId, createNotification())
 
+        val database = AppDatabase.getDatabase(this)
+        messageDao = database.messageDao()
+
         val bluetoothManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         bleConnectionManager = BleConnectionManager(this, bluetoothManager.adapter)
         bleConnectionManager.startServer(bluetoothManager)
+
+        bleConnectionManager.onMessageReceived = { message ->
+            val incomingMessage = MessageEntity(
+                messageId = UUID.randomUUID().toString(),
+                senderId = "RemoteNode",
+                isFromMe = false,
+                payload = message,
+                timestamp = System.currentTimeMillis()
+            )
+            serviceScope.launch {
+                messageDao.insertMessage(incomingMessage)
+            }
+            uiMessageCallback?.invoke(message)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -83,7 +112,21 @@ class MeshService : Service() {
     }
 
     fun sendMessage(message: String) {
+        val outgoingMessage = MessageEntity(
+            messageId = UUID.randomUUID().toString(),
+            senderId = bleConnectionManager.nodeId,
+            isFromMe = true,
+            payload = message,
+            timestamp = System.currentTimeMillis()
+        )
+        serviceScope.launch {
+            messageDao.insertMessage(outgoingMessage)
+        }
         bleConnectionManager.sendMessage(message)
+    }
+
+    fun getAllMessages(): Flow<List<MessageEntity>> {
+        return messageDao.getAllMessages()
     }
 
     fun setCallbacks(
@@ -92,7 +135,7 @@ class MeshService : Service() {
         onConnectionStateChanged: (Boolean, String) -> Unit
     ) {
         bleConnectionManager.onDeviceFound = onDeviceFound
-        bleConnectionManager.onMessageReceived = onMessageReceived
         bleConnectionManager.onConnectionStateChanged = onConnectionStateChanged
+        this.uiMessageCallback = onMessageReceived
     }
 }
