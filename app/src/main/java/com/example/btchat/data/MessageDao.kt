@@ -6,18 +6,22 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import kotlinx.coroutines.flow.Flow
 
+// DAO INTERFACE SECTION
 @Dao
 interface MessageDao {
 
-    // INSERT OPERATIONS
+    // INSERT OPERATIONS SECTION
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertMessage(message: MessageEntity)
 
-    // QUERY OPERATIONS
+    // QUERY OPERATIONS SECTION
     @Query("SELECT * FROM messages ORDER BY timestamp ASC")
     fun getAllMessages(): Flow<List<MessageEntity>>
 
-    // DELETE OPERATIONS
+    @Query("SELECT * FROM messages WHERE targetId = :targetId OR senderId = :targetId OR targetId = 'BROADCAST' ORDER BY timestamp ASC")
+    fun getMessagesForConversation(targetId: String): Flow<List<MessageEntity>>
+
+    // DELETE OPERATIONS SECTION
     @Query("DELETE FROM messages")
     suspend fun clearAllMessages()
 }

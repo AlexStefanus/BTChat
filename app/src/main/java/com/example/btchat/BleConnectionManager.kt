@@ -24,7 +24,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.util.Base64
 import java.util.UUID
+import javax.crypto.SecretKey
 
 @Suppress("DEPRECATION")
 class BleConnectionManager(
@@ -38,11 +40,18 @@ class BleConnectionManager(
     private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     private val MAX_CONNECTIONS = 4
     private val RECONNECT_DELAY_MS = 5000L
-    private val MAX_PAYLOAD_LENGTH = 150 // Diperbesar karena tidak ada overhead enkripsi
+    private val MAX_PAYLOAD_LENGTH = 150
+    private val PK_SYNC_PREFIX = "PK_SYNC::"
 
     // STATE VARIABLES SECTION
     val nodeId: String = UUID.randomUUID().toString()
+    var username: String = "User_${nodeId.take(4)}"
     private val messageAssembler = MessageAssembler()
+    private val cryptoManager = CryptoManager()
+    private val keyPair = cryptoManager.generateKeyPair()
+    private val e2eSessionKeys = mutableMapOf<String, SecretKey>()
+    private val peerNames = mutableMapOf<String, String>()
+    private val macToNodeId = mutableMapOf<String, String>()
 
     private var bluetoothGattServer: BluetoothGattServer? = null
     private val connectedClients = mutableSetOf<BluetoothDevice>()
@@ -55,8 +64,39 @@ class BleConnectionManager(
 
     // CALLBACKS INTERFACE SECTION
     var onDeviceFound: ((BluetoothDevice) -> Unit)? = null
-    var onMessageReceived: ((String) -> Unit)? = null
+    var onMessageReceived: ((String, String) -> Unit)? = null
     var onConnectionStateChanged: ((Boolean, String) -> Unit)? = null
+    var onPeerIdentified: ((String, String, String) -> Unit)? = null
+
+    // CRYPTOGRAPHY & KEY EXCHANGE SECTION
+    private fun broadcastMyPublicKey() {
+        val publicKeyBytes = keyPair.public.encoded
+        val publicKeyBase64 = Base64.encodeToString(publicKeyBytes, Base64.NO_WRAP)
+        val payload = "$PK_SYNC_PREFIX$publicKeyBase64::$username"
+        transmitToMesh(payload, "BROADCAST")
+    }
+
+    private fun processIncomingPublicKey(originId: String, payload: String, deviceAddress: String) {
+        val data = payload.removePrefix(PK_SYNC_PREFIX).split("::")
+        if (data.isNotEmpty()) {
+            val base64Key = data[0]
+            val peerName = if (data.size > 1) data[1] else "Unknown_${originId.take(4)}"
+
+            try {
+                val peerPublicKeyBytes = Base64.decode(base64Key, Base64.NO_WRAP)
+                val sharedSecret = cryptoManager.generateSharedSecret(keyPair.private, peerPublicKeyBytes)
+                e2eSessionKeys[originId] = sharedSecret
+                peerNames[originId] = peerName
+                macToNodeId[deviceAddress] = originId
+
+                Handler(Looper.getMainLooper()).post {
+                    onPeerIdentified?.invoke(originId, peerName, deviceAddress)
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+    }
 
     // BLE ADVERTISING LOGIC SECTION
     private val advertiseCallback = object : AdvertiseCallback() {
@@ -73,12 +113,16 @@ class BleConnectionManager(
             .setConnectable(true)
             .build()
 
-        val data = AdvertiseData.Builder()
+        val mainData = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .build()
 
-        bluetoothLeAdvertiser?.startAdvertising(settings, data, advertiseCallback)
+        val scanResponseData = AdvertiseData.Builder()
+            .setIncludeDeviceName(true)
+            .build()
+
+        bluetoothLeAdvertiser?.startAdvertising(settings, mainData, scanResponseData, advertiseCallback)
     }
 
     @SuppressLint("MissingPermission")
@@ -199,6 +243,7 @@ class BleConnectionManager(
 
                     Handler(Looper.getMainLooper()).post {
                         onConnectionStateChanged?.invoke(true, device.address)
+                        broadcastMyPublicKey()
                     }
 
                     if (connectedClients.size + connectedServers.size >= MAX_CONNECTIONS) {
@@ -289,14 +334,6 @@ class BleConnectionManager(
             }
         }
 
-        override fun onCharacteristicWrite(
-            gatt: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-            status: Int
-        ) {
-            super.onCharacteristicWrite(gatt, characteristic, status)
-        }
-
         override fun onDescriptorWrite(
             gatt: BluetoothGatt,
             descriptor: BluetoothGattDescriptor,
@@ -311,6 +348,7 @@ class BleConnectionManager(
 
                     Handler(Looper.getMainLooper()).post {
                         onConnectionStateChanged?.invoke(true, address)
+                        broadcastMyPublicKey()
                     }
 
                     if (connectedServers.size + connectedClients.size >= MAX_CONNECTIONS) {
@@ -348,9 +386,32 @@ class BleConnectionManager(
     }
 
     // COMMUNICATION LOGIC SECTION
+    fun sendMessage(message: String, targetId: String = "BROADCAST") {
+        val finalTargetId = macToNodeId[targetId] ?: targetId
+        var finalPayload = message
+
+        if (finalTargetId != "BROADCAST") {
+            val secretKey = e2eSessionKeys[finalTargetId]
+            if (secretKey != null) {
+                try {
+                    val plaintextBytes = message.toByteArray(Charsets.UTF_8)
+                    val encryptedBytes = cryptoManager.encrypt(plaintextBytes, secretKey)
+                    finalPayload = Base64.encodeToString(encryptedBytes, Base64.NO_WRAP)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    return
+                }
+            } else {
+                return
+            }
+        }
+
+        transmitToMesh(finalPayload, finalTargetId)
+    }
+
     @SuppressLint("MissingPermission")
-    fun sendMessage(message: String) {
-        val chunks = message.chunked(MAX_PAYLOAD_LENGTH)
+    private fun transmitToMesh(payload: String, targetId: String) {
+        val chunks = payload.chunked(MAX_PAYLOAD_LENGTH)
         val messageId = UUID.randomUUID().toString()
         val totalChunks = chunks.size
 
@@ -358,7 +419,7 @@ class BleConnectionManager(
             val packet = MeshPacket(
                 messageId = messageId,
                 originId = nodeId,
-                targetId = "BROADCAST",
+                targetId = targetId,
                 ttl = 3,
                 chunkIndex = index,
                 totalChunks = totalChunks,
@@ -418,9 +479,25 @@ class BleConnectionManager(
         val fullPayload = messageAssembler.processIncomingChunk(packet)
 
         if (fullPayload != null) {
-            if (packet.targetId == "BROADCAST" || packet.targetId == nodeId) {
+            if (fullPayload.startsWith(PK_SYNC_PREFIX)) {
                 if (packet.originId != nodeId) {
-                    onMessageReceived?.invoke(fullPayload)
+                    processIncomingPublicKey(packet.originId, fullPayload, senderDevice.address)
+                }
+            } else if (packet.targetId == "BROADCAST") {
+                if (packet.originId != nodeId) {
+                    onMessageReceived?.invoke(fullPayload, packet.originId)
+                }
+            } else if (packet.targetId == nodeId) {
+                val secretKey = e2eSessionKeys[packet.originId]
+                if (secretKey != null) {
+                    try {
+                        val encryptedBytes = Base64.decode(fullPayload, Base64.NO_WRAP)
+                        val decryptedBytes = cryptoManager.decrypt(encryptedBytes, secretKey)
+                        val decryptedMessage = String(decryptedBytes, Charsets.UTF_8)
+                        onMessageReceived?.invoke(decryptedMessage, packet.originId)
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
                 }
             }
         }

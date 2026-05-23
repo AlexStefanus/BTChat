@@ -16,6 +16,8 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.example.btchat.data.AppDatabase
+import com.example.btchat.data.ContactDao
+import com.example.btchat.data.ContactEntity
 import com.example.btchat.data.MessageDao
 import com.example.btchat.data.MessageEntity
 import kotlinx.coroutines.CoroutineScope
@@ -27,9 +29,10 @@ import java.util.UUID
 
 class MeshService : Service() {
 
-    // STATE VARIABLES
+    // STATE VARIABLES SECTION
     private lateinit var bleConnectionManager: BleConnectionManager
     private lateinit var messageDao: MessageDao
+    private lateinit var contactDao: ContactDao
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val binder = LocalBinder()
     private val channelId = "BTChatMeshChannel"
@@ -53,25 +56,26 @@ class MeshService : Service() {
         }
     }
 
-    // BINDER COMPONENT
+    // BINDER COMPONENT SECTION
     inner class LocalBinder : Binder() {
         fun getService(): MeshService = this@MeshService
     }
 
-    // LIFECYCLE
+    // LIFECYCLE SECTION
     override fun onCreate() {
         super.onCreate()
         val database = AppDatabase.getDatabase(this)
         messageDao = database.messageDao()
+        contactDao = database.contactDao()
 
         val bluetoothManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         bleConnectionManager = BleConnectionManager(this, bluetoothManager.adapter)
 
-        // PENAMBAHAN LOGIKA: Mencegat pesan masuk dan menyimpannya ke Database
-        bleConnectionManager.onMessageReceived = { payload ->
+        bleConnectionManager.onMessageReceived = { payload, originId ->
             val incomingMessage = MessageEntity(
                 messageId = UUID.randomUUID().toString(),
-                senderId = "RemoteNode",
+                senderId = originId,
+                targetId = bleConnectionManager.nodeId,
                 isFromMe = false,
                 payload = payload,
                 timestamp = System.currentTimeMillis()
@@ -125,7 +129,7 @@ class MeshService : Service() {
             .build()
     }
 
-    // EXPOSED PUBLIC API
+    // EXPOSED PUBLIC API SECTION
     fun startScanning() {
         bleConnectionManager.startScanning()
     }
@@ -134,10 +138,11 @@ class MeshService : Service() {
         bleConnectionManager.connectToDevice(device)
     }
 
-    fun sendMessage(message: String) {
+    fun sendMessage(message: String, targetId: String = "BROADCAST") {
         val outgoingMessage = MessageEntity(
             messageId = UUID.randomUUID().toString(),
             senderId = bleConnectionManager.nodeId,
+            targetId = targetId,
             isFromMe = true,
             payload = message,
             timestamp = System.currentTimeMillis()
@@ -145,19 +150,39 @@ class MeshService : Service() {
         serviceScope.launch {
             messageDao.insertMessage(outgoingMessage)
         }
-        bleConnectionManager.sendMessage(message)
+        bleConnectionManager.sendMessage(message, targetId)
     }
 
     fun getAllMessages(): Flow<List<MessageEntity>> {
         return messageDao.getAllMessages()
     }
 
+    fun getMessagesForConversation(targetId: String): Flow<List<MessageEntity>> {
+        return messageDao.getMessagesForConversation(targetId)
+    }
+
     fun setCallbacks(
         onDeviceFound: (BluetoothDevice) -> Unit,
-        onConnectionStateChanged: (Boolean, String) -> Unit
+        onConnectionStateChanged: (Boolean, String) -> Unit,
+        onPeerIdentified: (String, String, String) -> Unit
     ) {
-        // Callback onMessageReceived dihapus dari sini agar tidak menimpa instruksi database
         bleConnectionManager.onDeviceFound = onDeviceFound
         bleConnectionManager.onConnectionStateChanged = onConnectionStateChanged
+        bleConnectionManager.onPeerIdentified = onPeerIdentified
+    }
+
+    fun setMyUsername(name: String) {
+        bleConnectionManager.username = name
+    }
+
+    // CONTACT OPERATIONS SECTION
+    fun saveContact(nodeId: String, displayName: String) {
+        serviceScope.launch {
+            contactDao.insertOrUpdateContact(ContactEntity(nodeId, displayName))
+        }
+    }
+
+    fun getAllContacts(): Flow<List<ContactEntity>> {
+        return contactDao.getAllContacts()
     }
 }
