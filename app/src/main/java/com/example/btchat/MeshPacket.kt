@@ -8,8 +8,6 @@ data class MeshPacket(
     val originId: String,
     val targetId: String,
     var ttl: Int,
-    val chunkIndex: Int = 0,
-    val totalChunks: Int = 1,
     val payload: String
 ) {
     // SERIALIZATION SECTION
@@ -19,8 +17,6 @@ data class MeshPacket(
         jsonObject.put("originId", originId)
         jsonObject.put("targetId", targetId)
         jsonObject.put("ttl", ttl)
-        jsonObject.put("chunkIndex", chunkIndex)
-        jsonObject.put("totalChunks", totalChunks)
         jsonObject.put("payload", payload)
 
         return jsonObject.toString().toByteArray(Charsets.UTF_8)
@@ -38,8 +34,6 @@ data class MeshPacket(
                     originId = jsonObject.getString("originId"),
                     targetId = jsonObject.getString("targetId"),
                     ttl = jsonObject.getInt("ttl"),
-                    chunkIndex = jsonObject.optInt("chunkIndex", 0),
-                    totalChunks = jsonObject.optInt("totalChunks", 1),
                     payload = jsonObject.getString("payload")
                 )
             } catch (e: Exception) {

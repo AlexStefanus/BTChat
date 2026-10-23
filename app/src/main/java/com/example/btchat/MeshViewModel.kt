@@ -1,11 +1,14 @@
 package com.example.btchat
 
+import android.app.Application
 import android.bluetooth.BluetoothDevice
-import androidx.lifecycle.ViewModel
+import android.content.Context
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.btchat.data.ContactEntity
 import com.example.btchat.data.MessageEntity
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,6 +19,10 @@ import kotlinx.coroutines.launch
 data class MeshUiState(
     val isServiceBound: Boolean = false,
     val isConnected: Boolean = false,
+    val isScanning: Boolean = false,
+    val isDarkMode: Boolean = true,
+    val myUsername: String = "Alexander",
+    val myNodeId: String = "",
     val discoveredDevices: List<BluetoothDevice> = emptyList(),
     val currentTargetId: String = "BROADCAST",
     val activePeers: Map<String, String> = emptyMap(),
@@ -23,10 +30,17 @@ data class MeshUiState(
     val contacts: List<ContactEntity> = emptyList()
 )
 
-class MeshViewModel : ViewModel() {
+class MeshViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val prefs = application.getSharedPreferences("btchat_prefs", Context.MODE_PRIVATE)
 
     // STATE VARIABLES SECTION
-    private val _uiState = MutableStateFlow(MeshUiState())
+    private val _uiState = MutableStateFlow(
+        MeshUiState(
+            isDarkMode = prefs.getBoolean("is_dark_mode", true),
+            myUsername = prefs.getString("user_display_name", "Alexander") ?: "Alexander"
+        )
+    )
     val uiState: StateFlow<MeshUiState> = _uiState.asStateFlow()
 
     private val _messages = MutableStateFlow<List<MessageEntity>>(emptyList())
@@ -39,11 +53,18 @@ class MeshViewModel : ViewModel() {
     private var messageObservationJob: Job? = null
     private var allMessageObservationJob: Job? = null
     private var contactObservationJob: Job? = null
+    private var scanTimeoutJob: Job? = null
 
     // SERVICE BINDING SECTION
     fun setService(service: MeshService?) {
         meshService = service
-        _uiState.update { it.copy(isServiceBound = service != null) }
+        _uiState.update {
+            it.copy(
+                isServiceBound = service != null,
+                myUsername = service?.getMyUsername() ?: it.myUsername,
+                myNodeId = service?.getMyNodeId() ?: it.myNodeId
+            )
+        }
 
         if (service != null) {
             observeMessages(_uiState.value.currentTargetId)
@@ -67,7 +88,13 @@ class MeshViewModel : ViewModel() {
                     val currentMacMap = _uiState.value.macToNodeId.toMutableMap()
                     currentMacMap[macAddress] = peerId
 
-                    _uiState.update { it.copy(activePeers = currentPeers, macToNodeId = currentMacMap) }
+                    _uiState.update {
+                        it.copy(
+                            activePeers = currentPeers,
+                            macToNodeId = currentMacMap,
+                            isConnected = true
+                        )
+                    }
 
                     if (_uiState.value.currentTargetId == macAddress) {
                         observeMessages(macAddress)
@@ -78,14 +105,32 @@ class MeshViewModel : ViewModel() {
             messageObservationJob?.cancel()
             allMessageObservationJob?.cancel()
             contactObservationJob?.cancel()
+            scanTimeoutJob?.cancel()
             _uiState.update {
                 it.copy(
                     isConnected = false,
+                    isScanning = false,
                     discoveredDevices = emptyList(),
                     activePeers = emptyMap(),
                     macToNodeId = emptyMap()
                 )
             }
+        }
+    }
+
+    // THEME SELECTION SECTION
+    fun toggleDarkMode(enabled: Boolean) {
+        prefs.edit().putBoolean("is_dark_mode", enabled).apply()
+        _uiState.update { it.copy(isDarkMode = enabled) }
+    }
+
+    // USERNAME MANAGEMENT SECTION
+    fun updateMyUsername(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isNotBlank()) {
+            prefs.edit().putString("user_display_name", trimmed).apply()
+            meshService?.setMyUsername(trimmed)
+            _uiState.update { it.copy(myUsername = trimmed) }
         }
     }
 
@@ -131,9 +176,22 @@ class MeshViewModel : ViewModel() {
         }
     }
 
-    // MESH OPERATIONS SECTION
+    // MESH SCANNING OPERATIONS SECTION
     fun startScanning() {
+        _uiState.update { it.copy(isScanning = true, discoveredDevices = emptyList()) }
         meshService?.startScanning()
+
+        scanTimeoutJob?.cancel()
+        scanTimeoutJob = viewModelScope.launch {
+            delay(12000L) // Berhenti scanning setelah 12 detik agar hemat daya baterai
+            _uiState.update { it.copy(isScanning = false) }
+        }
+    }
+
+    fun stopScanning() {
+        scanTimeoutJob?.cancel()
+        _uiState.update { it.copy(isScanning = false) }
+        meshService?.stopScanning()
     }
 
     fun connectToDevice(device: BluetoothDevice) {
@@ -144,11 +202,5 @@ class MeshViewModel : ViewModel() {
         val currentTarget = _uiState.value.currentTargetId
         val resolvedTarget = _uiState.value.macToNodeId[currentTarget] ?: currentTarget
         meshService?.sendMessage(message, resolvedTarget)
-    }
-
-    fun updateMyUsername(name: String) {
-        if(name.isNotBlank()) {
-            meshService?.setMyUsername(name)
-        }
     }
 }

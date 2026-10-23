@@ -4,38 +4,54 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -43,11 +59,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,14 +74,25 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.navigation.NavController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.example.btchat.data.MessageEntity
+import com.example.btchat.ui.theme.BTChatTheme
+import com.example.btchat.ui.theme.DateBadgeBackground
+import com.example.btchat.ui.theme.MeshConnectedGreen
+import com.example.btchat.ui.theme.MeshErrorRed
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
@@ -93,8 +123,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme {
-                Surface(color = MaterialTheme.colorScheme.background) {
+            val uiState by viewModel.uiState.collectAsState()
+            BTChatTheme(darkTheme = uiState.isDarkMode) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background
+                ) {
                     BtChatNavigationApp(viewModel)
                 }
             }
@@ -183,7 +217,86 @@ fun BtChatNavigationApp(viewModel: MeshViewModel) {
             val targetId = backStackEntry.arguments?.getString("targetId") ?: return@composable
             ChatScreen(viewModel = viewModel, targetId = targetId, navController = navController)
         }
+        composable("settings") {
+            SettingsScreen(viewModel = viewModel, navController = navController)
+        }
     }
+}
+
+// FORMAT TIME HELPER
+fun formatTimestamp(timestamp: Long): String {
+    if (timestamp <= 0L) return ""
+    val now = System.currentTimeMillis()
+    val diffDays = (now - timestamp) / (1000 * 60 * 60 * 24)
+
+    return when {
+        diffDays == 0L -> SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestamp))
+        diffDays == 1L -> "Kemarin"
+        diffDays < 7L -> SimpleDateFormat("EEE", Locale.getDefault()).format(Date(timestamp))
+        else -> SimpleDateFormat("dd/MM", Locale.getDefault()).format(Date(timestamp))
+    }
+}
+
+// STATUS INDIKATOR PERANGKAT REAKTIF (Bluetooth & Lokasi)
+@Composable
+fun rememberDeviceReadinessState(): Pair<Boolean, String> {
+    val context = LocalContext.current
+    val bluetoothManager = remember { context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager }
+    val locationManager = remember { context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager }
+
+    fun checkStatus(): Pair<Boolean, String> {
+        val isBtEnabled = bluetoothManager?.adapter?.isEnabled == true
+        val isLocEnabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            locationManager?.isLocationEnabled == true
+        } else {
+            locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true ||
+            locationManager?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
+        }
+
+        return when {
+            !isBtEnabled && !isLocEnabled -> false to "Bluetooth & Lokasi Belum Diaktifkan"
+            !isBtEnabled -> false to "Bluetooth Belum Diaktifkan"
+            !isLocEnabled -> false to "Lokasi Belum Diaktifkan"
+            else -> true to "Perangkat Siap Terhubung"
+        }
+    }
+
+    var status by remember { mutableStateOf(checkStatus()) }
+
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, intent: Intent?) {
+                status = checkStatus()
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(LocationManager.PROVIDERS_CHANGED_ACTION)
+        }
+        context.registerReceiver(receiver, filter)
+        onDispose {
+            try {
+                context.unregisterReceiver(receiver)
+            } catch (e: Exception) {
+                // Ignore
+            }
+        }
+    }
+
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                status = checkStatus()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    return status
 }
 
 // HOME SCREEN SECTION
@@ -194,21 +307,59 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
     val allMessages by viewModel.allMessages.collectAsState()
     var showScanDialog by remember { mutableStateOf(false) }
 
+    val (isDeviceReady, statusText) = rememberDeviceReadinessState()
+
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("BTChat", fontWeight = FontWeight.Bold) },
+                title = {
+                    Column {
+                        Text(
+                            text = "BTChat",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 22.sp
+                        )
+                        // Indikator Status Perangkat Reaktif (Hijau: Siap Terhubung, Merah: Belum Aktif)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            val dotColor = if (isDeviceReady) MeshConnectedGreen else MeshErrorRed
+
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isDeviceReady) MaterialTheme.colorScheme.onSurfaceVariant else MeshErrorRed
+                            )
+                        }
+                    }
+                },
                 actions = {
+                    IconButton(onClick = { navController.navigate("settings") }) {
+                        Icon(
+                            Icons.Default.Settings,
+                            contentDescription = "Pengaturan Nama & Tema",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                     IconButton(onClick = {
                         viewModel.startScanning()
                         showScanDialog = true
                     }) {
-                        Icon(Icons.Default.Search, contentDescription = "Scan Devices")
+                        Icon(
+                            Icons.Default.Search,
+                            contentDescription = "Pindai Perangkat Sekitar",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    containerColor = MaterialTheme.colorScheme.background,
+                    titleContentColor = MaterialTheme.colorScheme.onBackground
                 )
             )
         }
@@ -221,49 +372,116 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
             val contacts = uiState.contacts
             val activePeers = uiState.activePeers
 
-            val chatList = mutableSetOf<String>()
-            contacts.forEach { chatList.add(it.nodeId) }
-            activePeers.keys.forEach { chatList.add(it) }
+            // Kumpulkan daftar ID percakapan
+            val chatSet = mutableSetOf<String>()
+            contacts.forEach { chatSet.add(it.nodeId) }
+            activePeers.keys.forEach { chatSet.add(it) }
 
-            LazyColumn(modifier = Modifier.fillMaxSize()) {
-                items(chatList.toList()) { peerId ->
-                    val contactName = contacts.find { it.nodeId == peerId }?.displayName
-                    val peerName = activePeers[peerId] ?: "Unknown Node"
-                    val displayName = contactName ?: peerName
+            // Proposal Bab 3.4.2 Skenario #12: Urutkan kontak berdasarkan waktu pesan terakhir (Descending)
+            val sortedChatList = chatSet.toList().sortedByDescending { peerId ->
+                allMessages.lastOrNull {
+                    (it.isFromMe && it.targetId == peerId) || (!it.isFromMe && it.senderId == peerId)
+                }?.timestamp ?: 0L
+            }
 
-                    val lastMessage = allMessages.lastOrNull {
-                        (it.isFromMe && it.targetId == peerId) || (!it.isFromMe && it.senderId == peerId)
-                    }
+            if (sortedChatList.isEmpty()) {
+                // Tampilan Empty State Minimalis (Hanya tulisan "Belum Ada Percakapan")
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Belum Ada Percakapan",
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(modifier = Modifier.fillMaxSize()) {
+                    items(sortedChatList) { peerId ->
+                        val contactName = contacts.find { it.nodeId == peerId }?.displayName
+                        val peerName = activePeers[peerId] ?: "Unknown Node"
+                        val displayName = contactName ?: peerName
 
-                    val snippetText = if (lastMessage != null) {
-                        val prefix = if (lastMessage.isFromMe) "✓ " else ""
-                        "$prefix${lastMessage.payload}"
-                    } else {
-                        peerId
-                    }
+                        val lastMessage = allMessages.lastOrNull {
+                            (it.isFromMe && it.targetId == peerId) || (!it.isFromMe && it.senderId == peerId)
+                        }
 
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                            .clickable { navController.navigate("chat/$peerId") },
-                        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        val snippetText = if (lastMessage != null) {
+                            val prefix = if (lastMessage.isFromMe) "✓ " else ""
+                            "$prefix${lastMessage.payload}"
+                        } else {
+                            peerId
+                        }
+
+                        val timeString = if (lastMessage != null) formatTimestamp(lastMessage.timestamp) else ""
+
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp)
+                                .clickable { navController.navigate("chat/$peerId") },
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surface
+                            ),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
                         ) {
-                            Icon(Icons.Default.Person, contentDescription = null)
-                            Spacer(modifier = Modifier.width(16.dp))
-                            Column {
-                                Text(text = displayName, fontWeight = FontWeight.Bold)
-                                Text(
-                                    text = snippetText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    color = if (lastMessage != null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.outline
-                                )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            Icons.Default.Person,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(28.dp)
+                                        )
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.width(14.dp))
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = displayName,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 16.sp,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (timeString.isNotEmpty()) {
+                                            Text(
+                                                text = timeString,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = snippetText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = if (lastMessage != null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.outline
+                                    )
+                                }
                             }
                         }
                     }
@@ -272,43 +490,253 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
         }
     }
 
+    // DIALOG PEMINDAIAN PERANGKAT (Sesuai Mockup Gambar 3.8)
     if (showScanDialog) {
         AlertDialog(
-            onDismissRequest = { showScanDialog = false },
-            title = { Text("Perangkat Sekitar") },
+            onDismissRequest = {
+                viewModel.stopScanning()
+                showScanDialog = false
+            },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Perangkat Sekitar",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 20.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    IconButton(onClick = { viewModel.startScanning() }) {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = "Pindai Ulang",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            },
             text = {
-                LazyColumn {
-                    items(uiState.discoveredDevices) { device ->
-                        @SuppressLint("MissingPermission")
-                        val deviceName = device.name ?: "Unknown Device"
-                        Card(
+                Column {
+                    if (uiState.isScanning) {
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 4.dp)
-                                .clickable {
-                                    viewModel.connectToDevice(device)
-                                    showScanDialog = false
-                                    navController.navigate("chat/${device.address}")
-                                }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
                         ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(deviceName, fontWeight = FontWeight.Bold)
-                                Text(device.address, style = MaterialTheme.typography.bodySmall)
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = "Memindai sinyal BLE sekitar...",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    if (uiState.discoveredDevices.isEmpty()) {
+                        Text(
+                            text = if (uiState.isScanning) "Mendeteksi perangkat BLE..." else "Tidak ada perangkat ditemukan di sekitar. Pastikan Bluetooth perangkat lain menyala.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+                    } else {
+                        LazyColumn(modifier = Modifier.padding(top = 4.dp)) {
+                            items(uiState.discoveredDevices) { device ->
+                                @SuppressLint("MissingPermission")
+                                val deviceName = device.name ?: "Unknown Device"
+                                Card(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 4.dp)
+                                        .clickable {
+                                            viewModel.connectToDevice(device)
+                                            viewModel.stopScanning()
+                                            showScanDialog = false
+                                            navController.navigate("chat/${device.address}")
+                                        },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant
+                                    )
+                                ) {
+                                    Column(modifier = Modifier.padding(14.dp)) {
+                                        Text(
+                                            text = deviceName,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = device.address,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showScanDialog = false }) {
-                    Text("Tutup")
+                TextButton(
+                    onClick = {
+                        viewModel.stopScanning()
+                        showScanDialog = false
+                    }
+                ) {
+                    Text(
+                        text = "Tutup",
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
             }
         )
     }
 }
 
-// CHAT SCREEN SECTION
+// SETTINGS & NAMA SCREEN (Sesuai Mockup Gambar 3.7)
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(viewModel: MeshViewModel, navController: NavController) {
+    val uiState by viewModel.uiState.collectAsState()
+    var nameInput by remember { mutableStateOf(uiState.myUsername) }
+    var isError by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Nama", fontWeight = FontWeight.Bold) },
+                navigationIcon = {
+                    IconButton(onClick = { navController.navigateUp() }) {
+                        Icon(
+                            Icons.Default.ArrowBack,
+                            contentDescription = "Kembali",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    titleContentColor = MaterialTheme.colorScheme.onBackground
+                )
+            )
+        }
+    ) { paddingValues ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(paddingValues)
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column {
+                Text(
+                    text = "Nama Anda",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 6.dp)
+                )
+
+                OutlinedTextField(
+                    value = nameInput,
+                    onValueChange = {
+                        if (it.length <= 25) {
+                            nameInput = it
+                            if (it.isNotBlank()) isError = false
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    isError = isError,
+                    supportingText = {
+                        if (isError) {
+                            Text("Nama identitas tidak boleh kosong!", color = MaterialTheme.colorScheme.error)
+                        } else {
+                            Text("${nameInput.length}/25 karakter", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    },
+                    singleLine = true
+                )
+
+                Spacer(modifier = Modifier.height(24.dp))
+
+                // Card Pengaturan Tema (Dark / Light Mode)
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surface
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = "Mode Gelap (Dark Mode)",
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (uiState.isDarkMode) "Tema gelap modern aktif" else "Tema terang aktif",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = uiState.isDarkMode,
+                            onCheckedChange = { viewModel.toggleDarkMode(it) }
+                        )
+                    }
+                }
+            }
+
+            // Tombol Simpan Full-Width (Sesuai Mockup Gambar 3.7)
+            Button(
+                onClick = {
+                    if (nameInput.isBlank()) {
+                        isError = true
+                    } else {
+                        viewModel.updateMyUsername(nameInput)
+                        Toast.makeText(context, "Nama berhasil disimpan", Toast.LENGTH_SHORT).show()
+                        navController.navigateUp()
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+                shape = RoundedCornerShape(26.dp)
+            ) {
+                Text(
+                    text = "Simpan",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}
+
+// CHAT SCREEN SECTION (Sesuai Mockup Gambar 3.9)
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavController) {
@@ -317,36 +745,75 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
     var messageInput by remember { mutableStateOf("") }
     var showSaveContactDialog by remember { mutableStateOf(false) }
     var contactNameInput by remember { mutableStateOf("") }
+    var selectedMessageForInfo by remember { mutableStateOf<MessageEntity?>(null) }
+    val listState = rememberLazyListState()
 
     val resolvedNodeId = uiState.macToNodeId[targetId] ?: targetId
     val contactName = uiState.contacts.find { it.nodeId == resolvedNodeId || it.nodeId == targetId }?.displayName
     val displayName = contactName ?: targetId
 
-    androidx.compose.runtime.LaunchedEffect(targetId) {
+    LaunchedEffect(targetId) {
         viewModel.setTargetId(targetId)
+    }
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.size - 1)
+        }
     }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    Column(modifier = Modifier.clickable {
-                        showSaveContactDialog = true
-                    }) {
-                        Text(displayName, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (contactName == null) {
-                            Text("Ketuk untuk menyimpan", style = MaterialTheme.typography.bodySmall)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable { showSaveContactDialog = true }
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Default.Person,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = displayName,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 17.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (contactName == null) "Ketuk untuk menyimpan" else "Terhubung via Bluetooth",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 },
                 navigationIcon = {
                     IconButton(onClick = { navController.navigateUp() }) {
-                        Icon(Icons.Default.ArrowBack, contentDescription = "Back")
+                        Icon(
+                            Icons.Default.ArrowBack,
+                            contentDescription = "Kembali",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    containerColor = MaterialTheme.colorScheme.background,
+                    titleContentColor = MaterialTheme.colorScheme.onBackground
                 )
             )
         }
@@ -357,16 +824,48 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                 .padding(paddingValues)
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp),
+                    .padding(horizontal = 12.dp),
                 reverseLayout = false
             ) {
+                // Pemisah Sesi Waktu ("Hari Ini" sesuai Mockup Gambar 3.9)
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = DateBadgeBackground
+                        ) {
+                            Text(
+                                text = "Hari Ini",
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
                 items(messages) { msg ->
                     val isMine = msg.isFromMe
                     val alignment = if (isMine) Alignment.End else Alignment.Start
-                    val bubbleColor = if (isMine) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
+                    val bubbleColor = if (isMine) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    }
+                    val bubbleTextColor = if (isMine) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    }
 
                     Column(
                         modifier = Modifier
@@ -375,57 +874,119 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                         horizontalAlignment = alignment
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = bubbleColor
+                            shape = RoundedCornerShape(
+                                topStart = 16.dp,
+                                topEnd = 16.dp,
+                                bottomStart = if (isMine) 16.dp else 4.dp,
+                                bottomEnd = if (isMine) 4.dp else 16.dp
+                            ),
+                            color = bubbleColor,
+                            modifier = Modifier.clickable {
+                                selectedMessageForInfo = msg
+                            }
                         ) {
-                            Text(
-                                text = msg.payload,
-                                modifier = Modifier.padding(12.dp),
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                Text(
+                                    text = msg.payload,
+                                    fontSize = 15.sp,
+                                    color = bubbleTextColor
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Row(
+                                    modifier = Modifier.align(Alignment.End),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(msg.timestamp)),
+                                        fontSize = 10.sp,
+                                        color = bubbleTextColor.copy(alpha = 0.7f)
+                                    )
+                                    if (isMine) {
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Icon(
+                                            Icons.Default.Check,
+                                            contentDescription = "Terkirim",
+                                            modifier = Modifier.size(12.dp),
+                                            tint = bubbleTextColor.copy(alpha = 0.8f)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
+            // INPUT ROW SECTION (Sesuai Mockup Chat Bar)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(8.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 OutlinedTextField(
                     value = messageInput,
-                    onValueChange = { messageInput = it },
+                    onValueChange = { input ->
+                        if (input.length <= 150) {
+                            messageInput = input
+                        }
+                    },
                     modifier = Modifier.weight(1f),
-                    placeholder = { Text("Ketik pesan...") },
-                    shape = RoundedCornerShape(24.dp)
+                    placeholder = {
+                        Text(
+                            text = "Ketik pesan...",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    shape = RoundedCornerShape(26.dp),
+                    singleLine = true,
+                    supportingText = {
+                        if (messageInput.isNotEmpty()) {
+                            Text(
+                                text = "${messageInput.length}/150",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (messageInput.length >= 140) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                 )
+
                 IconButton(
                     onClick = {
                         if (messageInput.isNotBlank()) {
-                            viewModel.sendMessage(messageInput)
+                            viewModel.sendMessage(messageInput.trim())
                             messageInput = ""
                         }
                     },
-                    modifier = Modifier.padding(start = 8.dp)
+                    modifier = Modifier
+                        .padding(start = 6.dp)
+                        .size(48.dp)
                 ) {
-                    Icon(Icons.Default.Send, contentDescription = "Send", tint = MaterialTheme.colorScheme.primary)
+                    Icon(
+                        Icons.Default.Send,
+                        contentDescription = "Kirim Pesan",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(24.dp)
+                    )
                 }
             }
         }
     }
 
+    // DIALOG SIMPAN KONTAK
     if (showSaveContactDialog) {
         AlertDialog(
             onDismissRequest = { showSaveContactDialog = false },
-            title = { Text("Simpan Kontak") },
+            shape = RoundedCornerShape(20.dp),
+            title = { Text("Simpan Kontak", fontWeight = FontWeight.Bold) },
             text = {
                 OutlinedTextField(
                     value = contactNameInput,
                     onValueChange = { contactNameInput = it },
                     label = { Text("Nama Kontak") },
-                    singleLine = true
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
                 )
             },
             confirmButton = {
@@ -444,6 +1005,57 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
             dismissButton = {
                 TextButton(onClick = { showSaveContactDialog = false }) {
                     Text("Batal")
+                }
+            }
+        )
+    }
+
+    // DIALOG INFORMASI PAKET MESH (Fitur Presentasi Sidang)
+    selectedMessageForInfo?.let { message ->
+        AlertDialog(
+            onDismissRequest = { selectedMessageForInfo = null },
+            shape = RoundedCornerShape(20.dp),
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Default.Info,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Detail Paket BLE Mesh", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                }
+            },
+            text = {
+                Column {
+                    Text(
+                        text = "ID Pesan: ${message.messageId}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Waktu: ${SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()).format(Date(message.timestamp))}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Pengirim: ${if (message.isFromMe) "Perangkat Saya" else message.senderId}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Transmisi: Multi-Hop Controlled Flooding (TTL Maksimal = 3)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { selectedMessageForInfo = null }) {
+                    Text("Tutup", fontWeight = FontWeight.Bold)
                 }
             }
         )

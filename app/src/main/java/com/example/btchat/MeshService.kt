@@ -71,6 +71,13 @@ class MeshService : Service() {
         val bluetoothManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         bleConnectionManager = BleConnectionManager(this, bluetoothManager.adapter)
 
+        // Load persisted username if available
+        val prefs = getSharedPreferences("btchat_prefs", Context.MODE_PRIVATE)
+        val savedName = prefs.getString("user_display_name", null)
+        if (!savedName.isNullOrBlank()) {
+            bleConnectionManager.username = savedName
+        }
+
         bleConnectionManager.onMessageReceived = { payload, originId ->
             val incomingMessage = MessageEntity(
                 messageId = UUID.randomUUID().toString(),
@@ -134,23 +141,37 @@ class MeshService : Service() {
         bleConnectionManager.startScanning()
     }
 
+    fun stopScanning() {
+        bleConnectionManager.stopScanning()
+    }
+
+    fun isScanning(): Boolean {
+        return bleConnectionManager.isScanningActive
+    }
+
     fun connectToDevice(device: BluetoothDevice) {
         bleConnectionManager.connectToDevice(device)
     }
 
     fun sendMessage(message: String, targetId: String = "BROADCAST") {
+        val safeMessage = if (message.length > bleConnectionManager.MAX_PAYLOAD_LENGTH) {
+            message.take(bleConnectionManager.MAX_PAYLOAD_LENGTH)
+        } else {
+            message
+        }
+
         val outgoingMessage = MessageEntity(
             messageId = UUID.randomUUID().toString(),
             senderId = bleConnectionManager.nodeId,
             targetId = targetId,
             isFromMe = true,
-            payload = message,
+            payload = safeMessage,
             timestamp = System.currentTimeMillis()
         )
         serviceScope.launch {
             messageDao.insertMessage(outgoingMessage)
         }
-        bleConnectionManager.sendMessage(message, targetId)
+        bleConnectionManager.sendMessage(safeMessage, targetId)
     }
 
     fun getAllMessages(): Flow<List<MessageEntity>> {
@@ -171,8 +192,16 @@ class MeshService : Service() {
         bleConnectionManager.onPeerIdentified = onPeerIdentified
     }
 
+    fun getMyUsername(): String = bleConnectionManager.username
+
+    fun getMyNodeId(): String = bleConnectionManager.nodeId
+
     fun setMyUsername(name: String) {
+        val prefs = getSharedPreferences("btchat_prefs", Context.MODE_PRIVATE)
+        prefs.edit().putString("user_display_name", name).apply()
+
         bleConnectionManager.username = name
+        bleConnectionManager.broadcastIdentity()
     }
 
     // CONTACT OPERATIONS SECTION
