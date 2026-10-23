@@ -41,6 +41,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
@@ -49,6 +50,7 @@ import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -257,7 +259,7 @@ fun rememberDeviceReadinessState(): Pair<Boolean, String> {
             !isBtEnabled && !isLocEnabled -> false to "Bluetooth & Lokasi Belum Diaktifkan"
             !isBtEnabled -> false to "Bluetooth Belum Diaktifkan"
             !isLocEnabled -> false to "Lokasi Belum Diaktifkan"
-            else -> true to "Perangkat Siap Terhubung"
+            else -> true to "Terhubung"
         }
     }
 
@@ -371,16 +373,26 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
         ) {
             val contacts = uiState.contacts
             val activePeers = uiState.activePeers
+            val macMap = uiState.macToNodeId
 
-            // Kumpulkan daftar ID percakapan
+            // Kumpulkan daftar ID percakapan, normalisasikan ke Node ID jika ada di macMap
             val chatSet = mutableSetOf<String>()
             contacts.forEach { chatSet.add(it.nodeId) }
             activePeers.keys.forEach { chatSet.add(it) }
+            allMessages.forEach { msg ->
+                val peer = if (msg.isFromMe) msg.targetId else msg.senderId
+                if (peer != "BROADCAST") {
+                    val resolved = macMap[peer] ?: peer
+                    chatSet.add(resolved)
+                }
+            }
 
             // Proposal Bab 3.4.2 Skenario #12: Urutkan kontak berdasarkan waktu pesan terakhir (Descending)
             val sortedChatList = chatSet.toList().sortedByDescending { peerId ->
+                val associatedMacs = macMap.filter { it.value == peerId }.keys
+                val allAliases = (listOf(peerId) + associatedMacs).distinct()
                 allMessages.lastOrNull {
-                    (it.isFromMe && it.targetId == peerId) || (!it.isFromMe && it.senderId == peerId)
+                    (it.isFromMe && it.targetId in allAliases) || (!it.isFromMe && it.senderId in allAliases)
                 }?.timestamp ?: 0L
             }
 
@@ -401,18 +413,21 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
                     items(sortedChatList) { peerId ->
                         val contactName = contacts.find { it.nodeId == peerId }?.displayName
-                        val peerName = activePeers[peerId] ?: "Unknown Node"
+                        val peerName = activePeers[peerId] ?: (if (peerId.length <= 8) "Node $peerId" else peerId)
                         val displayName = contactName ?: peerName
 
+                        val associatedMacs = macMap.filter { it.value == peerId }.keys
+                        val allAliases = (listOf(peerId) + associatedMacs).distinct()
+
                         val lastMessage = allMessages.lastOrNull {
-                            (it.isFromMe && it.targetId == peerId) || (!it.isFromMe && it.senderId == peerId)
+                            (it.isFromMe && it.targetId in allAliases) || (!it.isFromMe && it.senderId in allAliases)
                         }
 
                         val snippetText = if (lastMessage != null) {
                             val prefix = if (lastMessage.isFromMe) "✓ " else ""
                             "$prefix${lastMessage.payload}"
                         } else {
-                            peerId
+                            ""
                         }
 
                         val timeString = if (lastMessage != null) formatTimestamp(lastMessage.timestamp) else ""
@@ -473,14 +488,16 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
                                             )
                                         }
                                     }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = snippetText,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        color = if (lastMessage != null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.outline
-                                    )
+                                    if (snippetText.isNotEmpty()) {
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = snippetText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -552,10 +569,21 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
                             modifier = Modifier.padding(vertical = 12.dp)
                         )
                     } else {
+                        val macMap = uiState.macToNodeId
+                        val uniqueDevices = uiState.discoveredDevices.distinctBy { device ->
+                            macMap[device.address] ?: device.address
+                        }
+
                         LazyColumn(modifier = Modifier.padding(top = 4.dp)) {
-                            items(uiState.discoveredDevices) { device ->
+                            items(uniqueDevices) { device ->
                                 @SuppressLint("MissingPermission")
-                                val deviceName = device.name ?: "Unknown Device"
+                                val peerNodeId = macMap[device.address]
+                                val contact = uiState.contacts.find { it.nodeId == peerNodeId }
+                                val activeName = peerNodeId?.let { uiState.activePeers[it] }
+                                val titleText = contact?.displayName ?: activeName ?: (device.name ?: if (peerNodeId != null) "Node $peerNodeId" else "Perangkat Sekitar")
+                                val subtitleText = if (peerNodeId != null) "Node $peerNodeId" else device.address
+                                val targetChatId = peerNodeId ?: device.address
+
                                 Card(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -564,7 +592,7 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
                                             viewModel.connectToDevice(device)
                                             viewModel.stopScanning()
                                             showScanDialog = false
-                                            navController.navigate("chat/${device.address}")
+                                            navController.navigate("chat/$targetChatId")
                                         },
                                     shape = RoundedCornerShape(12.dp),
                                     colors = CardDefaults.cardColors(
@@ -573,13 +601,13 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
                                 ) {
                                     Column(modifier = Modifier.padding(14.dp)) {
                                         Text(
-                                            text = deviceName,
+                                            text = titleText,
                                             fontWeight = FontWeight.Bold,
                                             color = MaterialTheme.colorScheme.onSurface
                                         )
                                         Spacer(modifier = Modifier.height(2.dp))
                                         Text(
-                                            text = device.address,
+                                            text = subtitleText,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -617,10 +645,16 @@ fun SettingsScreen(viewModel: MeshViewModel, navController: NavController) {
     var isError by remember { mutableStateOf(false) }
     val context = LocalContext.current
 
+    LaunchedEffect(uiState.myUsername) {
+        if (nameInput.isBlank() || nameInput == "Alexander" || nameInput.startsWith("User_")) {
+            nameInput = uiState.myUsername
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Nama", fontWeight = FontWeight.Bold) },
+                title = { Text("Pengaturan", fontWeight = FontWeight.Bold) },
                 navigationIcon = {
                     IconButton(onClick = { navController.navigateUp() }) {
                         Icon(
@@ -744,13 +778,15 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
     val messages by viewModel.messages.collectAsState()
     var messageInput by remember { mutableStateOf("") }
     var showSaveContactDialog by remember { mutableStateOf(false) }
+    var showDeleteConfirmDialog by remember { mutableStateOf(false) }
     var contactNameInput by remember { mutableStateOf("") }
     var selectedMessageForInfo by remember { mutableStateOf<MessageEntity?>(null) }
     val listState = rememberLazyListState()
 
     val resolvedNodeId = uiState.macToNodeId[targetId] ?: targetId
     val contactName = uiState.contacts.find { it.nodeId == resolvedNodeId || it.nodeId == targetId }?.displayName
-    val displayName = contactName ?: targetId
+    val activeName = uiState.activePeers[resolvedNodeId] ?: uiState.activePeers[targetId]
+    val displayName = contactName ?: activeName ?: (if (resolvedNodeId.length <= 8) "Node $resolvedNodeId" else resolvedNodeId)
 
     LaunchedEffect(targetId) {
         viewModel.setTargetId(targetId)
@@ -808,6 +844,15 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                             Icons.Default.ArrowBack,
                             contentDescription = "Kembali",
                             tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { showDeleteConfirmDialog = true }) {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = "Hapus Obrolan",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 },
@@ -1004,6 +1049,33 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
             },
             dismissButton = {
                 TextButton(onClick = { showSaveContactDialog = false }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+
+    // DIALOG KONFIRMASI HAPUS PERCAKAPAN
+    if (showDeleteConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirmDialog = false },
+            shape = RoundedCornerShape(20.dp),
+            title = { Text("Hapus Obrolan?", fontWeight = FontWeight.Bold) },
+            text = { Text("Riwayat percakapan dengan $displayName akan dihapus.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteConversation(targetId)
+                        showDeleteConfirmDialog = false
+                        navController.navigateUp()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Hapus")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirmDialog = false }) {
                     Text("Batal")
                 }
             }

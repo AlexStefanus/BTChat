@@ -18,4 +18,7 @@ interface ContactDao {
 
     @Query("SELECT displayName FROM contacts WHERE nodeId = :nodeId LIMIT 1")
     suspend fun getContactName(nodeId: String): String?
+
+    @Query("DELETE FROM contacts WHERE nodeId = :nodeId")
+    suspend fun deleteContact(nodeId: String)
 }

@@ -24,6 +24,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import java.util.Locale
 import java.util.UUID
 
 @Suppress("DEPRECATION")
@@ -41,12 +42,51 @@ class BleConnectionManager(
     val MAX_PAYLOAD_LENGTH = 150
     private val USER_SYNC_PREFIX = "USER_SYNC::"
 
+    companion object {
+        fun getDefaultDeviceName(): String {
+            val manufacturer = Build.MANUFACTURER.replaceFirstChar {
+                if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString()
+            }
+            val model = Build.MODEL
+            val fullName = if (model.startsWith(manufacturer, ignoreCase = true)) {
+                model
+            } else {
+                "$manufacturer $model"
+            }.trim()
+
+            return if (fullName.isNotBlank()) fullName.take(25) else "Android Device"
+        }
+
+        fun getOrGenerateNodeId(context: Context): String {
+            val prefs = context.getSharedPreferences("btchat_prefs", Context.MODE_PRIVATE)
+            var savedId = prefs.getString("persistent_node_id", null)
+            if (savedId.isNullOrBlank()) {
+                savedId = UUID.randomUUID().toString().replace("-", "").take(8).uppercase()
+                prefs.edit().putString("persistent_node_id", savedId).apply()
+            }
+            return savedId
+        }
+
+        fun getOrInitUsername(context: Context): String {
+            val prefs = context.getSharedPreferences("btchat_prefs", Context.MODE_PRIVATE)
+            var savedName = prefs.getString("user_display_name", null)
+            if (savedName.isNullOrBlank()) {
+                savedName = getDefaultDeviceName()
+                prefs.edit().putString("user_display_name", savedName).apply()
+            }
+            return savedName
+        }
+    }
+
     // STATE VARIABLES SECTION
-    val nodeId: String = UUID.randomUUID().toString()
-    var username: String = "User_${nodeId.take(4)}"
+    val nodeId: String = getOrGenerateNodeId(context)
+    var username: String = getOrInitUsername(context)
     private val messageAssembler = MessageAssembler()
     private val peerNames = mutableMapOf<String, String>()
     private val macToNodeId = mutableMapOf<String, String>()
+
+    fun getMacToNodeIdMap(): Map<String, String> = synchronized(macToNodeId) { macToNodeId.toMap() }
+    fun getPeerNamesMap(): Map<String, String> = synchronized(peerNames) { peerNames.toMap() }
 
     private var bluetoothGattServer: BluetoothGattServer? = null
     private val connectedClients = mutableSetOf<BluetoothDevice>()
@@ -74,10 +114,10 @@ class BleConnectionManager(
 
     private fun processIncomingIdentity(originId: String, payload: String, deviceAddress: String) {
         val peerName = payload.removePrefix(USER_SYNC_PREFIX).trim()
-        val finalPeerName = if (peerName.isNotEmpty()) peerName else "Unknown_${originId.take(4)}"
+        val finalPeerName = if (peerName.isNotEmpty()) peerName else "Node $originId"
 
-        peerNames[originId] = finalPeerName
-        macToNodeId[deviceAddress] = originId
+        synchronized(peerNames) { peerNames[originId] = finalPeerName }
+        synchronized(macToNodeId) { macToNodeId[deviceAddress] = originId }
 
         Handler(Looper.getMainLooper()).post {
             onPeerIdentified?.invoke(originId, finalPeerName, deviceAddress)
@@ -88,6 +128,17 @@ class BleConnectionManager(
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {}
         override fun onStartFailure(errorCode: Int) {}
+    }
+
+    private fun getSafeMfrPayload(nodeId: String, username: String): ByteArray {
+        val prefix = "$nodeId:"
+        val prefixBytes = prefix.toByteArray(Charsets.UTF_8)
+        val maxUserBytes = 27 - prefixBytes.size
+        var trimmedName = username
+        while (trimmedName.isNotEmpty() && trimmedName.toByteArray(Charsets.UTF_8).size > maxUserBytes) {
+            trimmedName = trimmedName.dropLast(1)
+        }
+        return prefixBytes + trimmedName.toByteArray(Charsets.UTF_8)
     }
 
     @SuppressLint("MissingPermission")
@@ -104,8 +155,11 @@ class BleConnectionManager(
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .build()
 
+        // Sematkan Node ID dan Nama Tampilan ke dalam Manufacturer Data (0xFFFF - maks 31 bytes total)
+        val mfrPayload = getSafeMfrPayload(nodeId, username)
         val scanResponseData = AdvertiseData.Builder()
-            .setIncludeDeviceName(true)
+            .setIncludeDeviceName(false)
+            .addManufacturerData(0xFFFF, mfrPayload)
             .build()
 
         bluetoothLeAdvertiser?.startAdvertising(settings, mainData, scanResponseData, advertiseCallback)
@@ -116,11 +170,59 @@ class BleConnectionManager(
         bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
     }
 
+    @SuppressLint("MissingPermission")
+    fun updateUsername(newUsername: String) {
+        username = newUsername
+        broadcastIdentity()
+        if (connectedClients.size + connectedServers.size < MAX_CONNECTIONS) {
+            stopAdvertising()
+            startAdvertising()
+        }
+    }
+
     // BLE SCANNER LOGIC SECTION
     private val scanCallback = object : ScanCallback() {
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            parseScanResult(result)
             onDeviceFound?.invoke(result.device)
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onBatchScanResults(results: MutableList<ScanResult>?) {
+            results?.forEach { result ->
+                parseScanResult(result)
+                onDeviceFound?.invoke(result.device)
+            }
+        }
+
+        private fun parseScanResult(result: ScanResult) {
+            val mfrData = result.scanRecord?.getManufacturerSpecificData(0xFFFF)
+            if (mfrData != null && mfrData.isNotEmpty()) {
+                val combined = String(mfrData, Charsets.UTF_8)
+                val parts = combined.split(":", limit = 2)
+                val peerNodeId = parts[0]
+                val peerUsername = if (parts.size > 1) parts[1] else ""
+
+                if (peerNodeId.isNotBlank()) {
+                    synchronized(macToNodeId) {
+                        macToNodeId[result.device.address] = peerNodeId
+                    }
+                    if (peerUsername.isNotBlank()) {
+                        synchronized(peerNames) {
+                            peerNames[peerNodeId] = peerUsername
+                        }
+                    }
+                }
+            } else {
+                val serviceData = result.scanRecord?.getServiceData(ParcelUuid(SERVICE_UUID))
+                if (serviceData != null && serviceData.isNotEmpty()) {
+                    val peerNodeId = String(serviceData, Charsets.UTF_8)
+                    synchronized(macToNodeId) {
+                        macToNodeId[result.device.address] = peerNodeId
+                    }
+                }
+            }
         }
     }
 
@@ -443,7 +545,7 @@ class BleConnectionManager(
             if (packet.originId != nodeId) {
                 onMessageReceived?.invoke(packet.payload, packet.originId)
             }
-        } else if (packet.targetId == nodeId) {
+        } else if (packet.targetId == nodeId || synchronized(macToNodeId) { macToNodeId[packet.targetId] == nodeId }) {
             if (packet.originId != nodeId) {
                 onMessageReceived?.invoke(packet.payload, packet.originId)
             }

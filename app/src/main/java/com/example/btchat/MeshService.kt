@@ -182,6 +182,20 @@ class MeshService : Service() {
         return messageDao.getMessagesForConversation(targetId)
     }
 
+    fun getMessagesForConversation(ids: List<String>): Flow<List<MessageEntity>> {
+        return messageDao.getMessagesForConversation(ids)
+    }
+
+    fun deleteConversation(ids: List<String>) {
+        serviceScope.launch {
+            messageDao.deleteConversation(ids)
+        }
+    }
+
+    fun getMacToNodeIdMap(): Map<String, String> {
+        return bleConnectionManager.getMacToNodeIdMap()
+    }
+
     fun setCallbacks(
         onDeviceFound: (BluetoothDevice) -> Unit,
         onConnectionStateChanged: (Boolean, String) -> Unit,
@@ -196,18 +210,25 @@ class MeshService : Service() {
 
     fun getMyNodeId(): String = bleConnectionManager.nodeId
 
+    fun getPeerNamesMap(): Map<String, String> = bleConnectionManager.getPeerNamesMap()
+
     fun setMyUsername(name: String) {
         val prefs = getSharedPreferences("btchat_prefs", Context.MODE_PRIVATE)
         prefs.edit().putString("user_display_name", name).apply()
 
-        bleConnectionManager.username = name
-        bleConnectionManager.broadcastIdentity()
+        bleConnectionManager.updateUsername(name)
     }
 
     // CONTACT OPERATIONS SECTION
     fun saveContact(nodeId: String, displayName: String) {
         serviceScope.launch {
             contactDao.insertOrUpdateContact(ContactEntity(nodeId, displayName))
+        }
+    }
+
+    fun deleteContact(nodeId: String) {
+        serviceScope.launch {
+            contactDao.deleteContact(nodeId)
         }
     }
 

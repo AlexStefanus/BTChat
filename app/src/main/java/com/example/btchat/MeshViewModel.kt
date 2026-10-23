@@ -21,7 +21,7 @@ data class MeshUiState(
     val isConnected: Boolean = false,
     val isScanning: Boolean = false,
     val isDarkMode: Boolean = true,
-    val myUsername: String = "Alexander",
+    val myUsername: String = BleConnectionManager.getDefaultDeviceName(),
     val myNodeId: String = "",
     val discoveredDevices: List<BluetoothDevice> = emptyList(),
     val currentTargetId: String = "BROADCAST",
@@ -38,7 +38,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(
         MeshUiState(
             isDarkMode = prefs.getBoolean("is_dark_mode", true),
-            myUsername = prefs.getString("user_display_name", "Alexander") ?: "Alexander"
+            myUsername = prefs.getString("user_display_name", null) ?: BleConnectionManager.getDefaultDeviceName()
         )
     )
     val uiState: StateFlow<MeshUiState> = _uiState.asStateFlow()
@@ -74,8 +74,25 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
             service.setCallbacks(
                 onDeviceFound = { device ->
                     val currentList = _uiState.value.discoveredDevices
-                    if (currentList.none { it.address == device.address }) {
-                        _uiState.update { it.copy(discoveredDevices = currentList + device) }
+                    val updatedList = if (currentList.none { it.address == device.address }) {
+                        currentList + device
+                    } else {
+                        currentList
+                    }
+                    val currentMacMap = _uiState.value.macToNodeId.toMutableMap()
+                    service.getMacToNodeIdMap().forEach { (mac, nid) ->
+                        currentMacMap[mac] = nid
+                    }
+                    val currentPeers = _uiState.value.activePeers.toMutableMap()
+                    service.getPeerNamesMap().forEach { (nid, name) ->
+                        currentPeers[nid] = name
+                    }
+                    _uiState.update {
+                        it.copy(
+                            discoveredDevices = updatedList,
+                            macToNodeId = currentMacMap,
+                            activePeers = currentPeers
+                        )
                     }
                 },
                 onConnectionStateChanged = { connected, _ ->
@@ -97,7 +114,8 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     if (_uiState.value.currentTargetId == macAddress) {
-                        observeMessages(macAddress)
+                        _uiState.update { it.copy(currentTargetId = peerId) }
+                        observeMessages(peerId)
                     }
                 }
             )
@@ -143,8 +161,12 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     private fun observeMessages(targetId: String) {
         messageObservationJob?.cancel()
         messageObservationJob = viewModelScope.launch {
-            val actualTargetId = _uiState.value.macToNodeId[targetId] ?: targetId
-            meshService?.getMessagesForConversation(actualTargetId)?.collect { msgs ->
+            val macMap = _uiState.value.macToNodeId
+            val actualTargetId = macMap[targetId] ?: targetId
+            val associatedMacs = macMap.filter { it.value == actualTargetId }.keys
+            val allAliases = (listOf(actualTargetId, targetId) + associatedMacs).distinct()
+
+            meshService?.getMessagesForConversation(allAliases)?.collect { msgs ->
                 _messages.value = msgs
             }
         }
@@ -174,6 +196,16 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
         if (nodeId.isNotBlank() && displayName.isNotBlank()) {
             meshService?.saveContact(nodeId, displayName)
         }
+    }
+
+    fun deleteConversation(targetId: String) {
+        val macMap = _uiState.value.macToNodeId
+        val actualTargetId = macMap[targetId] ?: targetId
+        val associatedMacs = macMap.filter { it.value == actualTargetId }.keys
+        val allAliases = (listOf(actualTargetId, targetId) + associatedMacs).distinct()
+
+        meshService?.deleteConversation(allAliases)
+        meshService?.deleteContact(actualTargetId)
     }
 
     // MESH SCANNING OPERATIONS SECTION

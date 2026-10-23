@@ -21,7 +21,13 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE targetId = :targetId OR senderId = :targetId OR targetId = 'BROADCAST' ORDER BY timestamp ASC")
     fun getMessagesForConversation(targetId: String): Flow<List<MessageEntity>>
 
+    @Query("SELECT * FROM messages WHERE targetId IN (:ids) OR senderId IN (:ids) OR targetId = 'BROADCAST' ORDER BY timestamp ASC")
+    fun getMessagesForConversation(ids: List<String>): Flow<List<MessageEntity>>
+
     // DELETE OPERATIONS SECTION
+    @Query("DELETE FROM messages WHERE targetId IN (:ids) OR senderId IN (:ids)")
+    suspend fun deleteConversation(ids: List<String>)
+
     @Query("DELETE FROM messages")
     suspend fun clearAllMessages()
 }
