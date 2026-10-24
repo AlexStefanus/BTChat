@@ -43,6 +43,9 @@ class BleConnectionManager(
     private val USER_SYNC_PREFIX = "USER_SYNC::"
 
     companion object {
+        const val PREFS_PEER_NAMES = "btchat_peer_names"
+        const val PREFS_MAC_MAPPINGS = "btchat_mac_mappings"
+
         fun getDefaultDeviceName(): String {
             val manufacturer = Build.MANUFACTURER.replaceFirstChar {
                 if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString()
@@ -85,6 +88,77 @@ class BleConnectionManager(
     private val peerNames = mutableMapOf<String, String>()
     private val macToNodeId = mutableMapOf<String, String>()
 
+    init {
+        loadPersistedPeerData()
+    }
+
+    private fun loadPersistedPeerData() {
+        try {
+            val peerPrefs = context.getSharedPreferences(PREFS_PEER_NAMES, Context.MODE_PRIVATE)
+            peerPrefs.all.forEach { (key, value) ->
+                if (value is String && key.isNotBlank() && value.isNotBlank()) {
+                    synchronized(peerNames) {
+                        peerNames[key] = value
+                    }
+                }
+            }
+
+            val macPrefs = context.getSharedPreferences(PREFS_MAC_MAPPINGS, Context.MODE_PRIVATE)
+            macPrefs.all.forEach { (key, value) ->
+                if (value is String && key.isNotBlank() && value.isNotBlank()) {
+                    synchronized(macToNodeId) {
+                        macToNodeId[key] = value
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    fun savePeerName(nodeId: String, name: String) {
+        val trimmedNodeId = nodeId.trim()
+        val trimmedName = name.trim()
+        if (trimmedNodeId.isBlank() || trimmedName.isBlank()) return
+
+        synchronized(peerNames) {
+            val existing = peerNames[trimmedNodeId]
+            // Jangan timpa nama peer yang sudah tersimpan dengan fallback generic "Node ..."
+            if (trimmedName.startsWith("Node ", ignoreCase = true) && !existing.isNullOrBlank() && !existing.startsWith("Node ", ignoreCase = true)) {
+                return
+            }
+            peerNames[trimmedNodeId] = trimmedName
+        }
+
+        try {
+            context.getSharedPreferences(PREFS_PEER_NAMES, Context.MODE_PRIVATE)
+                .edit()
+                .putString(trimmedNodeId, trimmedName)
+                .apply()
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    fun saveMacMapping(macAddress: String, nodeId: String) {
+        val trimmedMac = macAddress.trim()
+        val trimmedNodeId = nodeId.trim()
+        if (trimmedMac.isBlank() || trimmedNodeId.isBlank()) return
+
+        synchronized(macToNodeId) {
+            macToNodeId[trimmedMac] = trimmedNodeId
+        }
+
+        try {
+            context.getSharedPreferences(PREFS_MAC_MAPPINGS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(trimmedMac, trimmedNodeId)
+                .apply()
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
     fun getMacToNodeIdMap(): Map<String, String> = synchronized(macToNodeId) { macToNodeId.toMap() }
     fun getPeerNamesMap(): Map<String, String> = synchronized(peerNames) { peerNames.toMap() }
 
@@ -116,11 +190,13 @@ class BleConnectionManager(
         val peerName = payload.removePrefix(USER_SYNC_PREFIX).trim()
         val finalPeerName = if (peerName.isNotEmpty()) peerName else "Node $originId"
 
-        synchronized(peerNames) { peerNames[originId] = finalPeerName }
-        synchronized(macToNodeId) { macToNodeId[deviceAddress] = originId }
+        savePeerName(originId, finalPeerName)
+        saveMacMapping(deviceAddress, originId)
+
+        val resolvedName = synchronized(peerNames) { peerNames[originId] ?: finalPeerName }
 
         Handler(Looper.getMainLooper()).post {
-            onPeerIdentified?.invoke(originId, finalPeerName, deviceAddress)
+            onPeerIdentified?.invoke(originId, resolvedName, deviceAddress)
         }
     }
 
@@ -201,25 +277,21 @@ class BleConnectionManager(
             if (mfrData != null && mfrData.isNotEmpty()) {
                 val combined = String(mfrData, Charsets.UTF_8)
                 val parts = combined.split(":", limit = 2)
-                val peerNodeId = parts[0]
-                val peerUsername = if (parts.size > 1) parts[1] else ""
+                val peerNodeId = parts[0].trim()
+                val peerUsername = if (parts.size > 1) parts[1].trim() else ""
 
                 if (peerNodeId.isNotBlank()) {
-                    synchronized(macToNodeId) {
-                        macToNodeId[result.device.address] = peerNodeId
-                    }
+                    saveMacMapping(result.device.address, peerNodeId)
                     if (peerUsername.isNotBlank()) {
-                        synchronized(peerNames) {
-                            peerNames[peerNodeId] = peerUsername
-                        }
+                        savePeerName(peerNodeId, peerUsername)
                     }
                 }
             } else {
                 val serviceData = result.scanRecord?.getServiceData(ParcelUuid(SERVICE_UUID))
                 if (serviceData != null && serviceData.isNotEmpty()) {
-                    val peerNodeId = String(serviceData, Charsets.UTF_8)
-                    synchronized(macToNodeId) {
-                        macToNodeId[result.device.address] = peerNodeId
+                    val peerNodeId = String(serviceData, Charsets.UTF_8).trim()
+                    if (peerNodeId.isNotBlank()) {
+                        saveMacMapping(result.device.address, peerNodeId)
                     }
                 }
             }
@@ -536,6 +608,10 @@ class BleConnectionManager(
         val packet = MeshPacket.fromByteArray(data) ?: return
 
         if (messageAssembler.isDuplicateOrMark(packet.messageId)) return
+
+        if (packet.originId.isNotBlank() && senderDevice.address.isNotBlank()) {
+            saveMacMapping(senderDevice.address, packet.originId)
+        }
 
         if (packet.payload.startsWith(USER_SYNC_PREFIX)) {
             if (packet.originId != nodeId) {

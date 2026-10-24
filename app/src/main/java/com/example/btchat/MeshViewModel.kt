@@ -34,11 +34,36 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
 
     private val prefs = application.getSharedPreferences("btchat_prefs", Context.MODE_PRIVATE)
 
+    companion object {
+        const val PREFS_PEER_NAMES = BleConnectionManager.PREFS_PEER_NAMES
+        const val PREFS_MAC_MAPPINGS = BleConnectionManager.PREFS_MAC_MAPPINGS
+
+        fun getPersistedPeerNames(context: Context): Map<String, String> {
+            return try {
+                val p = context.getSharedPreferences(PREFS_PEER_NAMES, Context.MODE_PRIVATE)
+                p.all.mapNotNull { (k, v) -> if (v is String && v.isNotBlank()) k to v else null }.toMap()
+            } catch (e: Exception) {
+                emptyMap()
+            }
+        }
+
+        fun getPersistedMacMappings(context: Context): Map<String, String> {
+            return try {
+                val p = context.getSharedPreferences(PREFS_MAC_MAPPINGS, Context.MODE_PRIVATE)
+                p.all.mapNotNull { (k, v) -> if (v is String && v.isNotBlank()) k to v else null }.toMap()
+            } catch (e: Exception) {
+                emptyMap()
+            }
+        }
+    }
+
     // STATE VARIABLES SECTION
     private val _uiState = MutableStateFlow(
         MeshUiState(
             isDarkMode = prefs.getBoolean("is_dark_mode", true),
-            myUsername = prefs.getString("user_display_name", null) ?: BleConnectionManager.getDefaultDeviceName()
+            myUsername = prefs.getString("user_display_name", null) ?: BleConnectionManager.getDefaultDeviceName(),
+            activePeers = getPersistedPeerNames(application),
+            macToNodeId = getPersistedMacMappings(application)
         )
     )
     val uiState: StateFlow<MeshUiState> = _uiState.asStateFlow()
@@ -58,15 +83,24 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     // SERVICE BINDING SECTION
     fun setService(service: MeshService?) {
         meshService = service
-        _uiState.update {
-            it.copy(
-                isServiceBound = service != null,
-                myUsername = service?.getMyUsername() ?: it.myUsername,
-                myNodeId = service?.getMyNodeId() ?: it.myNodeId
-            )
-        }
 
         if (service != null) {
+            val currentPeers = _uiState.value.activePeers.toMutableMap()
+            currentPeers.putAll(service.getPeerNamesMap())
+
+            val currentMacMap = _uiState.value.macToNodeId.toMutableMap()
+            currentMacMap.putAll(service.getMacToNodeIdMap())
+
+            _uiState.update {
+                it.copy(
+                    isServiceBound = true,
+                    myUsername = service.getMyUsername(),
+                    myNodeId = service.getMyNodeId(),
+                    activePeers = currentPeers,
+                    macToNodeId = currentMacMap
+                )
+            }
+
             observeMessages(_uiState.value.currentTargetId)
             observeAllMessages()
             observeContacts()
@@ -126,11 +160,10 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
             scanTimeoutJob?.cancel()
             _uiState.update {
                 it.copy(
+                    isServiceBound = false,
                     isConnected = false,
                     isScanning = false,
-                    discoveredDevices = emptyList(),
-                    activePeers = emptyMap(),
-                    macToNodeId = emptyMap()
+                    discoveredDevices = emptyList()
                 )
             }
         }
@@ -206,6 +239,10 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
 
         meshService?.deleteConversation(allAliases)
         meshService?.deleteContact(actualTargetId)
+
+        if (_uiState.value.currentTargetId in allAliases) {
+            _uiState.update { it.copy(currentTargetId = "BROADCAST") }
+        }
     }
 
     // MESH SCANNING OPERATIONS SECTION

@@ -3,6 +3,7 @@ package com.example.btchat
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -239,6 +240,16 @@ fun formatTimestamp(timestamp: Long): String {
     }
 }
 
+// SAFE BLUETOOTH DEVICE NAME HELPER (Menghindari SecurityException / Lint Warning)
+@SuppressLint("MissingPermission")
+fun getDeviceNameSafely(device: BluetoothDevice): String? {
+    return try {
+        device.name
+    } catch (e: SecurityException) {
+        null
+    }
+}
+
 // STATUS INDIKATOR PERANGKAT REAKTIF (Bluetooth & Lokasi)
 @Composable
 fun rememberDeviceReadinessState(): Pair<Boolean, String> {
@@ -378,13 +389,16 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
             // Kumpulkan daftar ID percakapan, normalisasikan ke Node ID jika ada di macMap
             val chatSet = mutableSetOf<String>()
             contacts.forEach { chatSet.add(it.nodeId) }
-            activePeers.keys.forEach { chatSet.add(it) }
             allMessages.forEach { msg ->
                 val peer = if (msg.isFromMe) msg.targetId else msg.senderId
                 if (peer != "BROADCAST") {
                     val resolved = macMap[peer] ?: peer
                     chatSet.add(resolved)
                 }
+            }
+            if (uiState.currentTargetId != "BROADCAST" && uiState.currentTargetId.isNotBlank()) {
+                val resolvedCurrent = macMap[uiState.currentTargetId] ?: uiState.currentTargetId
+                chatSet.add(resolvedCurrent)
             }
 
             // Proposal Bab 3.4.2 Skenario #12: Urutkan kontak berdasarkan waktu pesan terakhir (Descending)
@@ -576,11 +590,11 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
 
                         LazyColumn(modifier = Modifier.padding(top = 4.dp)) {
                             items(uniqueDevices) { device ->
-                                @SuppressLint("MissingPermission")
                                 val peerNodeId = macMap[device.address]
                                 val contact = uiState.contacts.find { it.nodeId == peerNodeId }
                                 val activeName = peerNodeId?.let { uiState.activePeers[it] }
-                                val titleText = contact?.displayName ?: activeName ?: (device.name ?: if (peerNodeId != null) "Node $peerNodeId" else "Perangkat Sekitar")
+                                val rawDeviceName = getDeviceNameSafely(device)
+                                val titleText = contact?.displayName ?: activeName ?: (rawDeviceName ?: if (peerNodeId != null) "Node $peerNodeId" else "Perangkat Sekitar")
                                 val subtitleText = if (peerNodeId != null) "Node $peerNodeId" else device.address
                                 val targetChatId = peerNodeId ?: device.address
 
@@ -804,7 +818,11 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                 title = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.clickable { showSaveContactDialog = true }
+                        modifier = Modifier.clickable {
+                            val initialName = contactName ?: activeName ?: if (displayName.startsWith("Node ")) "" else displayName
+                            contactNameInput = initialName
+                            showSaveContactDialog = true
+                        }
                     ) {
                         Surface(
                             shape = CircleShape,
@@ -1037,9 +1055,10 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
             confirmButton = {
                 Button(
                     onClick = {
-                        if (contactNameInput.isNotBlank()) {
+                        val trimmed = contactNameInput.trim()
+                        if (trimmed.isNotBlank()) {
                             val idToSave = uiState.macToNodeId[targetId] ?: targetId
-                            viewModel.saveContact(idToSave, contactNameInput)
+                            viewModel.saveContact(idToSave, trimmed)
                         }
                         showSaveContactDialog = false
                     }
