@@ -30,4 +30,11 @@ interface MessageDao {
 
     @Query("DELETE FROM messages")
     suspend fun clearAllMessages()
+
+    // MIGRATION OPERATIONS SECTION (Mencegah pesan tertinggal di MAC acak)
+    @Query("UPDATE messages SET targetId = :nodeId WHERE targetId = :macAddress")
+    suspend fun migrateMacTargetToNodeId(macAddress: String, nodeId: String)
+
+    @Query("UPDATE messages SET senderId = :nodeId WHERE senderId = :macAddress")
+    suspend fun migrateMacSenderToNodeId(macAddress: String, nodeId: String)
 }
