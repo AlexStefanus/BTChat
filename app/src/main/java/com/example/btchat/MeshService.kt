@@ -79,14 +79,15 @@ class MeshService : Service() {
             bleConnectionManager.username = savedName
         }
 
-        bleConnectionManager.onMessageReceived = { payload, originId ->
+        bleConnectionManager.onMessageReceived = { payload, originId, latency, messageId ->
             val incomingMessage = MessageEntity(
-                messageId = UUID.randomUUID().toString(),
+                messageId = messageId.ifBlank { UUID.randomUUID().toString() },
                 senderId = originId,
                 targetId = bleConnectionManager.nodeId,
                 isFromMe = false,
                 payload = payload,
-                timestamp = System.currentTimeMillis()
+                timestamp = System.currentTimeMillis(),
+                latency = latency
             )
             serviceScope.launch {
                 messageDao.insertMessage(incomingMessage)
@@ -163,19 +164,27 @@ class MeshService : Service() {
             message
         }
 
+        val messageId = UUID.randomUUID().toString()
         val outgoingMessage = MessageEntity(
-            messageId = UUID.randomUUID().toString(),
+            messageId = messageId,
             senderId = bleConnectionManager.nodeId,
             targetId = resolvedTargetId,
             isFromMe = true,
             payload = safeMessage,
-            timestamp = System.currentTimeMillis()
+            timestamp = System.currentTimeMillis(),
+            latency = 0L
         )
         serviceScope.launch {
             messageDao.insertMessage(outgoingMessage)
         }
-        bleConnectionManager.sendMessage(safeMessage, resolvedTargetId)
+        bleConnectionManager.sendMessage(safeMessage, resolvedTargetId, messageId)
     }
+
+    fun isConnected(): Boolean = bleConnectionManager.isMeshConnected()
+
+    fun isNodeConnected(targetId: String): Boolean = bleConnectionManager.isNodeConnected(targetId)
+
+    fun getActiveMeshPeers(): Set<String> = bleConnectionManager.getActiveMeshPeers()
 
     fun getAllMessages(): Flow<List<MessageEntity>> {
         return messageDao.getAllMessages()
@@ -202,10 +211,12 @@ class MeshService : Service() {
     fun setCallbacks(
         onDeviceFound: (BluetoothDevice) -> Unit,
         onConnectionStateChanged: (Boolean, String) -> Unit,
-        onPeerIdentified: (String, String, String) -> Unit
+        onPeerIdentified: (String, String, String) -> Unit,
+        onPeerDeparted: (String) -> Unit
     ) {
         bleConnectionManager.onDeviceFound = onDeviceFound
         bleConnectionManager.onConnectionStateChanged = onConnectionStateChanged
+        bleConnectionManager.onPeerDeparted = onPeerDeparted
         bleConnectionManager.onPeerIdentified = { peerId, peerName, macAddress ->
             // Otomatis migrasi pesan yang sempat tersimpan dengan MAC acak ke Node ID permanen
             serviceScope.launch {
@@ -214,6 +225,10 @@ class MeshService : Service() {
             }
             onPeerIdentified.invoke(peerId, peerName, macAddress)
         }
+    }
+
+    fun broadcastIdentity() {
+        bleConnectionManager.broadcastIdentity()
     }
 
     fun getMyUsername(): String = bleConnectionManager.username

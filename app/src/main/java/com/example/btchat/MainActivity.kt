@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -55,6 +56,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -90,9 +93,12 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.example.btchat.data.MessageEntity
 import com.example.btchat.ui.theme.BTChatTheme
+import com.example.btchat.ui.theme.DarkTopBarBackground
 import com.example.btchat.ui.theme.DateBadgeBackground
+import com.example.btchat.ui.theme.LightTopBarBackground
 import com.example.btchat.ui.theme.MeshConnectedGreen
 import com.example.btchat.ui.theme.MeshErrorRed
+import com.example.btchat.ui.theme.MeshSearchingYellow
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -371,7 +377,7 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
+                    containerColor = if (uiState.isDarkMode) DarkTopBarBackground else LightTopBarBackground,
                     titleContentColor = MaterialTheme.colorScheme.onBackground
                 )
             )
@@ -575,38 +581,66 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
                         }
                     }
 
-                    if (uiState.discoveredDevices.isEmpty()) {
+                    val macMap = uiState.macToNodeId
+                    val directNodeIds = mutableSetOf<String>()
+
+                    data class PeerItem(
+                        val id: String,
+                        val title: String,
+                        val subtitle: String,
+                        val device: BluetoothDevice? = null,
+                        val isDirect: Boolean = true
+                    )
+
+                    val peerItems = mutableListOf<PeerItem>()
+
+                    // 1. Simpul BLE Langsung (1-Hop) yang tertangkap antena radio
+                    val uniqueDevices = uiState.discoveredDevices.distinctBy { device ->
+                        macMap[device.address] ?: device.address
+                    }
+                    uniqueDevices.forEach { device ->
+                        val peerNodeId = macMap[device.address]
+                        if (peerNodeId != null) directNodeIds.add(peerNodeId)
+                        val contact = uiState.contacts.find { it.nodeId == peerNodeId }
+                        val activeName = peerNodeId?.let { uiState.activePeers[it] }
+                        val rawDeviceName = getDeviceNameSafely(device)
+                        val titleText = contact?.displayName ?: activeName ?: (rawDeviceName ?: if (peerNodeId != null) "Node $peerNodeId" else "Perangkat Sekitar")
+                        val subtitleText = if (peerNodeId != null) "Koneksi Langsung $peerNodeId" else device.address
+                        val targetChatId = peerNodeId ?: device.address
+                        peerItems.add(PeerItem(id = targetChatId, title = titleText, subtitle = subtitleText, device = device, isDirect = true))
+                    }
+
+                    // 2. Simpul Mesh yang Terhubung Melalui Perantara (Multi-Hop)
+                    uiState.activePeers.forEach { (peerId, peerName) ->
+                        if (peerId != uiState.myNodeId && !directNodeIds.contains(peerId)) {
+                            val contact = uiState.contacts.find { it.nodeId == peerId }
+                            val titleText = contact?.displayName ?: peerName
+                            val subtitleText = "Koneksi Mesh $peerId"
+                            peerItems.add(PeerItem(id = peerId, title = titleText, subtitle = subtitleText, device = null, isDirect = false))
+                        }
+                    }
+
+                    if (peerItems.isEmpty()) {
                         Text(
-                            text = if (uiState.isScanning) "Mendeteksi perangkat BLE..." else "Tidak ada perangkat ditemukan di sekitar. Pastikan Bluetooth perangkat lain menyala.",
+                            text = if (uiState.isScanning) "Mendeteksi sinyal BLE dan simpul mesh..." else "Tidak ada perangkat ditemukan di sekitar atau di mesh. Pastikan Bluetooth perangkat lain aktif.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(vertical = 12.dp)
                         )
                     } else {
-                        val macMap = uiState.macToNodeId
-                        val uniqueDevices = uiState.discoveredDevices.distinctBy { device ->
-                            macMap[device.address] ?: device.address
-                        }
-
                         LazyColumn(modifier = Modifier.padding(top = 4.dp)) {
-                            items(uniqueDevices) { device ->
-                                val peerNodeId = macMap[device.address]
-                                val contact = uiState.contacts.find { it.nodeId == peerNodeId }
-                                val activeName = peerNodeId?.let { uiState.activePeers[it] }
-                                val rawDeviceName = getDeviceNameSafely(device)
-                                val titleText = contact?.displayName ?: activeName ?: (rawDeviceName ?: if (peerNodeId != null) "Node $peerNodeId" else "Perangkat Sekitar")
-                                val subtitleText = if (peerNodeId != null) "Node $peerNodeId" else device.address
-                                val targetChatId = peerNodeId ?: device.address
-
+                            items(peerItems) { peer ->
                                 Card(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(vertical = 4.dp)
                                         .clickable {
-                                            viewModel.connectToDevice(device)
+                                            if (peer.device != null) {
+                                                viewModel.connectToDevice(peer.device)
+                                            }
                                             viewModel.stopScanning()
                                             showScanDialog = false
-                                            navController.navigate("chat/$targetChatId")
+                                            navController.navigate("chat/${peer.id}")
                                         },
                                     shape = RoundedCornerShape(12.dp),
                                     colors = CardDefaults.cardColors(
@@ -615,13 +649,13 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
                                 ) {
                                     Column(modifier = Modifier.padding(14.dp)) {
                                         Text(
-                                            text = titleText,
+                                            text = peer.title,
                                             fontWeight = FontWeight.Bold,
                                             color = MaterialTheme.colorScheme.onSurface
                                         )
                                         Spacer(modifier = Modifier.height(2.dp))
                                         Text(
-                                            text = subtitleText,
+                                            text = peer.subtitle,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -679,7 +713,7 @@ fun SettingsScreen(viewModel: MeshViewModel, navController: NavController) {
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
+                    containerColor = if (uiState.isDarkMode) DarkTopBarBackground else LightTopBarBackground,
                     titleContentColor = MaterialTheme.colorScheme.onBackground
                 )
             )
@@ -802,6 +836,19 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
     val activeName = uiState.activePeers[resolvedNodeId] ?: uiState.activePeers[targetId]
     val displayName = contactName ?: activeName ?: (if (resolvedNodeId.length <= 8) "Node $resolvedNodeId" else resolvedNodeId)
 
+    // Deteksi reaktif status keterhubungan simpul tujuan di jaringan mesh
+    val (isDeviceReady, _) = rememberDeviceReadinessState()
+    val isTargetConnected = isDeviceReady && (
+        viewModel.isTargetConnected(targetId) || (
+            uiState.isConnected && (
+                targetId == "BROADCAST" ||
+                uiState.activePeers.containsKey(resolvedNodeId) ||
+                uiState.activePeers.containsKey(targetId) ||
+                uiState.discoveredDevices.any { it.address == targetId || uiState.macToNodeId[it.address] == resolvedNodeId }
+            )
+        )
+    )
+
     LaunchedEffect(targetId) {
         viewModel.setTargetId(targetId)
     }
@@ -848,10 +895,21 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                                 overflow = TextOverflow.Ellipsis,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
+                            if (contactName == null) {
+                                Text(
+                                    text = "Ketuk untuk menyimpan",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             Text(
-                                text = if (contactName == null) "Ketuk untuk menyimpan" else "Terhubung via Bluetooth",
+                                text = if (isTargetConnected) "Terhubung via Bluetooth" else "Koneksi Terputus",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (isTargetConnected) MaterialTheme.colorScheme.onSurfaceVariant else MeshErrorRed,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -866,16 +924,38 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                     }
                 },
                 actions = {
-                    IconButton(onClick = { showDeleteConfirmDialog = true }) {
-                        Icon(
-                            Icons.Default.Delete,
-                            contentDescription = "Hapus Obrolan",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    var showMenu by remember { mutableStateOf(false) }
+                    Box {
+                        IconButton(onClick = { showMenu = true }) {
+                            Icon(
+                                Icons.Default.MoreVert,
+                                contentDescription = "Menu Lainnya",
+                                tint = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showMenu,
+                            onDismissRequest = { showMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Hapus Obrolan") },
+                                onClick = {
+                                    showMenu = false
+                                    showDeleteConfirmDialog = true
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.Delete,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
+                    containerColor = if (uiState.isDarkMode) DarkTopBarBackground else LightTopBarBackground,
                     titleContentColor = MaterialTheme.colorScheme.onBackground
                 )
             )
@@ -1142,6 +1222,16 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (!message.isFromMe) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        val isCompliant = message.latency < 500
+                        Text(
+                            text = "Latensi Transmisi: ${message.latency} ms (${if (isCompliant) "Memenuhi Standar RFC 5826 <500ms" else "Tinggi"})",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isCompliant) MeshConnectedGreen else MeshSearchingYellow
+                        )
+                    }
                 }
             },
             confirmButton = {

@@ -53,7 +53,7 @@ fun BTChatTheme(
         SideEffect {
             val window = (view.context as? Activity)?.window
             if (window != null) {
-                window.statusBarColor = colorScheme.background.toArgb()
+                window.statusBarColor = (if (darkTheme) DarkTopBarBackground else LightTopBarBackground).toArgb()
                 WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !darkTheme
             }
         }

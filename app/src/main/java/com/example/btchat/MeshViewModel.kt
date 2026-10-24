@@ -94,6 +94,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     isServiceBound = true,
+                    isConnected = service.isConnected(),
                     myUsername = service.getMyUsername(),
                     myNodeId = service.getMyNodeId(),
                     activePeers = currentPeers,
@@ -151,6 +152,11 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update { it.copy(currentTargetId = peerId) }
                         observeMessages(peerId)
                     }
+                },
+                onPeerDeparted = { departedId ->
+                    val currentPeers = _uiState.value.activePeers.toMutableMap()
+                    currentPeers.remove(departedId)
+                    _uiState.update { it.copy(activePeers = currentPeers) }
                 }
             )
         } else {
@@ -249,6 +255,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     fun startScanning() {
         _uiState.update { it.copy(isScanning = true, discoveredDevices = emptyList()) }
         meshService?.startScanning()
+        meshService?.broadcastIdentity()
 
         scanTimeoutJob?.cancel()
         scanTimeoutJob = viewModelScope.launch {
@@ -271,5 +278,9 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
         val currentTarget = _uiState.value.currentTargetId
         val resolvedTarget = _uiState.value.macToNodeId[currentTarget] ?: currentTarget
         meshService?.sendMessage(message, resolvedTarget)
+    }
+
+    fun isTargetConnected(targetId: String): Boolean {
+        return meshService?.isNodeConnected(targetId) ?: false
     }
 }

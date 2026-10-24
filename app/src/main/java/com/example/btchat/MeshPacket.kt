@@ -8,7 +8,8 @@ data class MeshPacket(
     val originId: String,
     val targetId: String,
     var ttl: Int,
-    val payload: String
+    val payload: String,
+    val timestamp: Long = System.currentTimeMillis()
 ) {
     // SERIALIZATION SECTION
     fun toByteArray(): ByteArray {
@@ -18,6 +19,7 @@ data class MeshPacket(
         jsonObject.put("targetId", targetId)
         jsonObject.put("ttl", ttl)
         jsonObject.put("payload", payload)
+        jsonObject.put("timestamp", timestamp)
 
         return jsonObject.toString().toByteArray(Charsets.UTF_8)
     }
@@ -34,7 +36,8 @@ data class MeshPacket(
                     originId = jsonObject.getString("originId"),
                     targetId = jsonObject.getString("targetId"),
                     ttl = jsonObject.getInt("ttl"),
-                    payload = jsonObject.getString("payload")
+                    payload = jsonObject.getString("payload"),
+                    timestamp = jsonObject.optLong("timestamp", System.currentTimeMillis())
                 )
             } catch (e: Exception) {
                 null

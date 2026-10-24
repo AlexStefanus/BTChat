@@ -11,5 +11,6 @@ data class MessageEntity(
     val targetId: String,
     val isFromMe: Boolean,
     val payload: String,
-    val timestamp: Long
+    val timestamp: Long,
+    val latency: Long = 0L
 )

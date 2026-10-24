@@ -33,3 +33,7 @@ val MeshConnectedGreen = Color(0xFF10B981)
 val MeshSearchingYellow = Color(0xFFF59E0B)
 val MeshErrorRed = Color(0xFFEF4444)
 val DateBadgeBackground = Color(0x3394A3B8)
+
+// TOP APP BAR COLORS (Lebih gelap dari background untuk kontras tegas)
+val DarkTopBarBackground = Color(0xFF11141D)
+val LightTopBarBackground = Color(0xFFE5E9F0)

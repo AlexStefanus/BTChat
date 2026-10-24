@@ -42,6 +42,7 @@ class BleConnectionManager(
     private val RECONNECT_DELAY_MS = 5000L
     val MAX_PAYLOAD_LENGTH = 150
     private val USER_SYNC_PREFIX = "USER_SYNC::"
+    private val PEER_LEFT_PREFIX = "PEER_LEFT::"
 
     companion object {
         const val PREFS_PEER_NAMES = "btchat_peer_names"
@@ -194,14 +195,49 @@ class BleConnectionManager(
     var isScanningActive: Boolean = false
         private set
 
+    // ACTIVE MESH PEERS TRACKING
+    private val activeMeshPeers = mutableSetOf<String>()
+
+    fun getActiveMeshPeers(): Set<String> = synchronized(activeMeshPeers) { activeMeshPeers.toSet() }
+
+    fun isMeshConnected(): Boolean = connectedClients.isNotEmpty() || connectedServers.isNotEmpty()
+
+    fun getDirectlyConnectedNodeIds(): Set<String> {
+        val result = mutableSetOf<String>()
+        synchronized(macToNodeId) {
+            connectedClients.forEach { dev ->
+                val nid = macToNodeId[dev.address] ?: dev.address
+                result.add(nid)
+            }
+            connectedServers.keys.forEach { addr ->
+                val nid = macToNodeId[addr] ?: addr
+                result.add(nid)
+            }
+        }
+        return result
+    }
+
+    fun isNodeConnected(targetId: String): Boolean {
+        if (targetId == "BROADCAST") return isMeshConnected()
+        val resolved = resolveToNodeId(targetId)
+        val directNodes = getDirectlyConnectedNodeIds()
+        if (directNodes.contains(resolved) || directNodes.contains(targetId)) return true
+        val activePeers = getActiveMeshPeers()
+        return isMeshConnected() && (activePeers.contains(resolved) || activePeers.contains(targetId))
+    }
+
     // CALLBACKS INTERFACE SECTION
     var onDeviceFound: ((BluetoothDevice) -> Unit)? = null
-    var onMessageReceived: ((String, String) -> Unit)? = null
+    var onMessageReceived: ((payload: String, originId: String, latency: Long, messageId: String) -> Unit)? = null
     var onConnectionStateChanged: ((Boolean, String) -> Unit)? = null
     var onPeerIdentified: ((String, String, String) -> Unit)? = null
+    var onPeerDeparted: ((String) -> Unit)? = null
 
     private fun notifyConnectionState(targetAddress: String = "") {
-        val isConnected = connectedClients.isNotEmpty() || connectedServers.isNotEmpty()
+        val isConnected = isMeshConnected()
+        if (!isConnected) {
+            synchronized(activeMeshPeers) { activeMeshPeers.clear() }
+        }
         Handler(Looper.getMainLooper()).post {
             onConnectionStateChanged?.invoke(isConnected, targetAddress)
         }
@@ -219,6 +255,10 @@ class BleConnectionManager(
 
         savePeerName(originId, finalPeerName)
         saveMacMapping(deviceAddress, originId)
+
+        synchronized(activeMeshPeers) {
+            activeMeshPeers.add(originId)
+        }
 
         val resolvedName = synchronized(peerNames) { peerNames[originId] ?: finalPeerName }
 
@@ -488,6 +528,16 @@ class BleConnectionManager(
                 connectedClients.remove(device)
                 connectionCooldowns[device.address] = System.currentTimeMillis() + COOLDOWN_MS
                 notifyConnectionState(device.address)
+
+                val peerNodeId = synchronized(macToNodeId) { macToNodeId[device.address] }
+                if (!peerNodeId.isNullOrBlank()) {
+                    synchronized(activeMeshPeers) { activeMeshPeers.remove(peerNodeId) }
+                    transmitToMesh("$PEER_LEFT_PREFIX$peerNodeId", "BROADCAST")
+                    Handler(Looper.getMainLooper()).post {
+                        onPeerDeparted?.invoke(peerNodeId)
+                    }
+                }
+
                 if (wasFull && connectedClients.size + connectedServers.size < MAX_CONNECTIONS) {
                     startScanning()
                     startAdvertising()
@@ -534,6 +584,10 @@ class BleConnectionManager(
                     if (connectedClients.size + connectedServers.size >= MAX_CONNECTIONS) return
                     connectedClients.add(device)
                     connectionCooldowns.remove(device.address)
+                    val nid = synchronized(macToNodeId) { macToNodeId[device.address] }
+                    if (!nid.isNullOrBlank()) {
+                        synchronized(activeMeshPeers) { activeMeshPeers.add(nid) }
+                    }
 
                     // Jika ada pending connection ke MAC ini, batalkan karena sudah terhubung via Server
                     pendingConnections.remove(device.address)
@@ -650,6 +704,15 @@ class BleConnectionManager(
                 connectionCooldowns[address] = System.currentTimeMillis() + COOLDOWN_MS
                 notifyConnectionState(address)
 
+                val peerNodeId = synchronized(macToNodeId) { macToNodeId[address] }
+                if (!peerNodeId.isNullOrBlank()) {
+                    synchronized(activeMeshPeers) { activeMeshPeers.remove(peerNodeId) }
+                    transmitToMesh("$PEER_LEFT_PREFIX$peerNodeId", "BROADCAST")
+                    Handler(Looper.getMainLooper()).post {
+                        onPeerDeparted?.invoke(peerNodeId)
+                    }
+                }
+
                 if (wasConnected && !attemptingReconnect.contains(address) && (connectedClients.size + connectedServers.size < MAX_CONNECTIONS)) {
                     attemptingReconnect.add(address)
                     reconnectHandler.postDelayed({
@@ -726,6 +789,10 @@ class BleConnectionManager(
 
                 if (!connectedServers.containsKey(address)) {
                     connectedServers[address] = gatt
+                    val nid = synchronized(macToNodeId) { macToNodeId[address] }
+                    if (!nid.isNullOrBlank()) {
+                        synchronized(activeMeshPeers) { activeMeshPeers.add(nid) }
+                    }
 
                     Handler(Looper.getMainLooper()).post {
                         notifyConnectionState(address)
@@ -767,20 +834,22 @@ class BleConnectionManager(
     }
 
     // COMMUNICATION LOGIC SECTION
-    fun sendMessage(message: String, targetId: String = "BROADCAST") {
+    fun sendMessage(message: String, targetId: String = "BROADCAST", messageId: String = UUID.randomUUID().toString()) {
         val finalTargetId = resolveToNodeId(targetId)
-        transmitToMesh(message, finalTargetId)
+        transmitToMesh(message, finalTargetId, messageId)
     }
 
     @SuppressLint("MissingPermission")
-    private fun transmitToMesh(payload: String, targetId: String) {
+    private fun transmitToMesh(payload: String, targetId: String, messageId: String = UUID.randomUUID().toString()) {
         val finalTargetId = resolveToNodeId(targetId)
         val safePayload = if (payload.length > MAX_PAYLOAD_LENGTH) payload.take(MAX_PAYLOAD_LENGTH) else payload
         val packet = MeshPacket(
+            messageId = messageId,
             originId = nodeId,
             targetId = finalTargetId,
             ttl = 3,
-            payload = safePayload
+            payload = safePayload,
+            timestamp = System.currentTimeMillis()
         )
 
         messageAssembler.markAsProcessed(packet.messageId)
@@ -862,9 +931,27 @@ class BleConnectionManager(
             return
         }
 
+        // KASUS 1B: Notifikasi Pemutusan Simpul Mesh (PEER_LEFT)
+        if (packet.payload.startsWith(PEER_LEFT_PREFIX)) {
+            val departedNodeId = packet.payload.removePrefix(PEER_LEFT_PREFIX).trim()
+            if (departedNodeId.isNotBlank()) {
+                synchronized(activeMeshPeers) { activeMeshPeers.remove(departedNodeId) }
+                Handler(Looper.getMainLooper()).post {
+                    onPeerDeparted?.invoke(departedNodeId)
+                }
+            }
+            if (packet.ttl > 1) {
+                packet.ttl -= 1
+                forwardPacket(packet, senderDevice)
+            }
+            return
+        }
+
+        val latency = (System.currentTimeMillis() - packet.timestamp).coerceAtLeast(0L)
+
         // KASUS 2: Paket Pesan Publik / Broadcast
         if (packet.targetId == "BROADCAST") {
-            onMessageReceived?.invoke(packet.payload, packet.originId)
+            onMessageReceived?.invoke(packet.payload, packet.originId, latency, packet.messageId)
             // Pesan broadcast wajib diteruskan ke seluruh simpul lain di jaringan
             if (packet.ttl > 1) {
                 packet.ttl -= 1
@@ -879,7 +966,7 @@ class BleConnectionManager(
         if (isForMe) {
             // Sesuai Gambar 3.4 Proposal: Jika perangkat ini adalah target penerima akhir,
             // langsung tampilkan di UI dan HENTIKAN perutean (JANGAN di-rebroadcast lagi).
-            onMessageReceived?.invoke(packet.payload, packet.originId)
+            onMessageReceived?.invoke(packet.payload, packet.originId, latency, packet.messageId)
         } else {
             // Perangkat ini bertindak sebagai Relay Node murni (Perantara):
             // Periksa sisa nilai TTL. Jika masih > 1, kurangi 1 dan pancarkan kembali.
@@ -961,5 +1048,8 @@ class BleConnectionManager(
         }
         connectedServers.clear()
         connectedClients.clear()
+        synchronized(activeMeshPeers) {
+            activeMeshPeers.clear()
+        }
     }
 }
