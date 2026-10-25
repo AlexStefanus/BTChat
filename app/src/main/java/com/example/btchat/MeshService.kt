@@ -91,17 +91,6 @@ class MeshService : Service() {
             }
         }
 
-        bleConnectionManager.onDeliveryAckReceived = { ackMsgId, _ ->
-            serviceScope.launch {
-                val msg = messageDao.getMessageById(ackMsgId)
-                if (msg != null && msg.isFromMe) {
-                    val rtt = (System.currentTimeMillis() - msg.timestamp).coerceAtLeast(10L)
-                    val oneWay = (rtt / 2).coerceAtLeast(5L)
-                    messageDao.updateMessageLatency(ackMsgId, oneWay)
-                }
-            }
-        }
-
         bleConnectionManager.startServer(bluetoothManager)
         bleConnectionManager.startPeriodicScan()
 

@@ -46,7 +46,6 @@ class BleConnectionManager(
     private val TIME_SYNC_REQ_PREFIX = "TS_REQ::"
     private val TIME_SYNC_RESP_PREFIX = "TS_RESP::"
     private val TIME_SYNC_CONFIRM_PREFIX = "TS_CONFIRM::"
-    private val MSG_ACK_PREFIX = "MSG_ACK::"
 
     companion object {
         const val PREFS_PEER_NAMES = "btchat_peer_names"
@@ -226,7 +225,6 @@ class BleConnectionManager(
 
     var onDeviceFound: ((BluetoothDevice) -> Unit)? = null
     var onMessageReceived: ((payload: String, originId: String, latency: Long, messageId: String) -> Unit)? = null
-    var onDeliveryAckReceived: ((messageId: String, peerId: String) -> Unit)? = null
     var onConnectionStateChanged: ((Boolean, String) -> Unit)? = null
     var onPeerIdentified: ((String, String, String) -> Unit)? = null
     var onPeerDeparted: ((String) -> Unit)? = null
@@ -1003,20 +1001,6 @@ class BleConnectionManager(
             return
         }
 
-        if (packet.payload.startsWith(MSG_ACK_PREFIX)) {
-            val parts = packet.payload.removePrefix(MSG_ACK_PREFIX).split("::")
-            if (parts.size >= 2) {
-                val ackMsgId = parts[0]
-                val targetRequester = parts[1]
-                if (targetRequester == nodeId) {
-                    Handler(Looper.getMainLooper()).post {
-                        onDeliveryAckReceived?.invoke(ackMsgId, packet.originId)
-                    }
-                }
-            }
-            return
-        }
-
         val latency = calculateNormalizedLatency(packet.originId, packet.timestamp)
 
         if (packet.targetId == "BROADCAST") {
@@ -1032,8 +1016,6 @@ class BleConnectionManager(
 
         if (isForMe) {
             onMessageReceived?.invoke(packet.payload, packet.originId, latency, packet.messageId)
-            val ackPayload = "$MSG_ACK_PREFIX${packet.messageId}::${packet.originId}"
-            transmitToMesh(ackPayload, packet.originId)
         } else {
             if (packet.ttl > 1) {
                 packet.ttl -= 1

@@ -997,8 +997,12 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                                 bottomEnd = if (isMine) 4.dp else 16.dp
                             ),
                             color = bubbleColor,
-                            modifier = Modifier.clickable {
-                                selectedMessageForInfo = msg
+                            modifier = if (!isMine) {
+                                Modifier.clickable {
+                                    selectedMessageForInfo = msg
+                                }
+                            } else {
+                                Modifier
                             }
                         ) {
                             Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
@@ -1191,7 +1195,7 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (message.latency > 0L) {
+                    if (!message.isFromMe) {
                         Spacer(modifier = Modifier.height(4.dp))
                         val isCompliant = message.latency < 500
                         Text(
@@ -1199,13 +1203,6 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.SemiBold,
                             color = if (isCompliant) MeshConnectedGreen else MeshSearchingYellow
-                        )
-                    } else if (message.isFromMe) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Status: Menunggu konfirmasi penerimaan...",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
