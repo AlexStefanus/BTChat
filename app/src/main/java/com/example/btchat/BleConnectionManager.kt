@@ -24,6 +24,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import androidx.core.content.edit
 import java.util.Locale
 import java.util.UUID
 
@@ -70,7 +71,7 @@ class BleConnectionManager(
             var savedId = prefs.getString("persistent_node_id", null)
             if (savedId.isNullOrBlank()) {
                 savedId = UUID.randomUUID().toString().replace("-", "").take(8).uppercase()
-                prefs.edit().putString("persistent_node_id", savedId).apply()
+                prefs.edit { putString("persistent_node_id", savedId) }
             }
             return savedId
         }
@@ -80,7 +81,7 @@ class BleConnectionManager(
             var savedName = prefs.getString("user_display_name", null)
             if (savedName.isNullOrBlank()) {
                 savedName = getDefaultDeviceName()
-                prefs.edit().putString("user_display_name", savedName).apply()
+                prefs.edit { putString("user_display_name", savedName) }
             }
             return savedName
         }
@@ -135,11 +136,10 @@ class BleConnectionManager(
 
         try {
             context.getSharedPreferences(PREFS_PEER_NAMES, Context.MODE_PRIVATE)
-                .edit()
-                .putString(trimmedNodeId, trimmedName)
-                .apply()
-        } catch (e: Exception) {
-            e.printStackTrace()
+                .edit {
+                    putString(trimmedNodeId, trimmedName)
+                }
+        } catch (_: Exception) {
         }
     }
 
@@ -154,11 +154,10 @@ class BleConnectionManager(
 
         try {
             context.getSharedPreferences(PREFS_MAC_MAPPINGS, Context.MODE_PRIVATE)
-                .edit()
-                .putString(trimmedMac, trimmedNodeId)
-                .apply()
-        } catch (e: Exception) {
-            e.printStackTrace()
+                .edit {
+                    putString(trimmedMac, trimmedNodeId)
+                }
+        } catch (_: Exception) {
         }
     }
 

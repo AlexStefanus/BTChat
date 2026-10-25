@@ -40,7 +40,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
@@ -48,7 +49,6 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -187,8 +187,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun checkAndEnableBluetooth() {
-        val bluetoothManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val bluetoothAdapter = bluetoothManager.adapter
+        val bluetoothManager = getSystemService(BluetoothManager::class.java)
+        val bluetoothAdapter = bluetoothManager?.adapter
 
         if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
             val enableBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
@@ -200,12 +200,8 @@ class MainActivity : ComponentActivity() {
 
     private fun startAndBindMeshService() {
         val serviceIntent = Intent(this, MeshService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(serviceIntent)
-        } else {
-            startService(serviceIntent)
-        }
-        bindService(serviceIntent, connection, Context.BIND_AUTO_CREATE)
+        startForegroundService(serviceIntent)
+        bindService(serviceIntent, connection, BIND_AUTO_CREATE)
     }
 }
 
@@ -244,7 +240,7 @@ fun formatTimestamp(timestamp: Long): String {
 fun getDeviceNameSafely(device: BluetoothDevice): String? {
     return try {
         device.name
-    } catch (e: SecurityException) {
+    } catch (_: SecurityException) {
         null
     }
 }
@@ -288,7 +284,7 @@ fun rememberDeviceReadinessState(): Pair<Boolean, String> {
         onDispose {
             try {
                 context.unregisterReceiver(receiver)
-            } catch (e: Exception) {
+            } catch (_: Exception) {
             }
         }
     }
@@ -688,7 +684,7 @@ fun SettingsScreen(viewModel: MeshViewModel, navController: NavController) {
                 navigationIcon = {
                     IconButton(onClick = { navController.navigateUp() }) {
                         Icon(
-                            Icons.Default.ArrowBack,
+                            Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Kembali",
                             tint = MaterialTheme.colorScheme.onSurface
                         )
@@ -895,7 +891,7 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                 navigationIcon = {
                     IconButton(onClick = { navController.navigateUp() }) {
                         Icon(
-                            Icons.Default.ArrowBack,
+                            Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Kembali",
                             tint = MaterialTheme.colorScheme.onSurface
                         )
@@ -1082,7 +1078,7 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                         .size(48.dp)
                 ) {
                     Icon(
-                        Icons.Default.Send,
+                        Icons.AutoMirrored.Filled.Send,
                         contentDescription = "Kirim Pesan",
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(24.dp)

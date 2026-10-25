@@ -21,9 +21,4 @@ class MessageAssembler {
     fun markAsProcessed(messageId: String) {
         processedMessageIds[messageId] = true
     }
-
-    @Synchronized
-    fun isAlreadyProcessed(messageId: String): Boolean {
-        return processedMessageIds.containsKey(messageId)
-    }
 }

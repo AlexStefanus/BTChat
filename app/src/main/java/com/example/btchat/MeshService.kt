@@ -12,9 +12,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Binder
-import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.edit
 import com.example.btchat.data.AppDatabase
 import com.example.btchat.data.ContactDao
 import com.example.btchat.data.ContactEntity
@@ -46,9 +46,11 @@ class MeshService : Service() {
                         bleConnectionManager.stopAll()
                     }
                     BluetoothAdapter.STATE_ON -> {
-                        val bluetoothManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-                        bleConnectionManager.startServer(bluetoothManager)
-                        bleConnectionManager.startPeriodicScan()
+                        val bluetoothManager = getSystemService(BluetoothManager::class.java)
+                        if (bluetoothManager != null) {
+                            bleConnectionManager.startServer(bluetoothManager)
+                            bleConnectionManager.startPeriodicScan()
+                        }
                     }
                 }
             }
@@ -65,10 +67,10 @@ class MeshService : Service() {
         messageDao = database.messageDao()
         contactDao = database.contactDao()
 
-        val bluetoothManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        bleConnectionManager = BleConnectionManager(this, bluetoothManager.adapter)
+        val bluetoothManager = getSystemService(BluetoothManager::class.java)
+        bleConnectionManager = BleConnectionManager(this, bluetoothManager?.adapter)
 
-        val prefs = getSharedPreferences("btchat_prefs", Context.MODE_PRIVATE)
+        val prefs = getSharedPreferences("btchat_prefs", MODE_PRIVATE)
         val savedName = prefs.getString("user_display_name", null)
         if (!savedName.isNullOrBlank()) {
             bleConnectionManager.username = savedName
@@ -124,15 +126,13 @@ class MeshService : Service() {
     }
 
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                channelId,
-                "Mesh Network Service",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            val manager = getSystemService(NotificationManager::class.java)
-            manager?.createNotificationChannel(channel)
-        }
+        val channel = NotificationChannel(
+            channelId,
+            "Mesh Network Service",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        val manager = getSystemService(NotificationManager::class.java)
+        manager?.createNotificationChannel(channel)
     }
 
     private fun createNotification(): Notification {
@@ -150,10 +150,6 @@ class MeshService : Service() {
 
     fun stopScanning() {
         bleConnectionManager.stopScanning()
-    }
-
-    fun isScanning(): Boolean {
-        return bleConnectionManager.isScanningActive
     }
 
     fun connectToDevice(device: BluetoothDevice) {
@@ -188,14 +184,8 @@ class MeshService : Service() {
 
     fun isNodeConnected(targetId: String): Boolean = bleConnectionManager.isNodeConnected(targetId)
 
-    fun getActiveMeshPeers(): Set<String> = bleConnectionManager.getActiveMeshPeers()
-
     fun getAllMessages(): Flow<List<MessageEntity>> {
         return messageDao.getAllMessages()
-    }
-
-    fun getMessagesForConversation(targetId: String): Flow<List<MessageEntity>> {
-        return messageDao.getMessagesForConversation(targetId)
     }
 
     fun getMessagesForConversation(ids: List<String>): Flow<List<MessageEntity>> {
@@ -241,8 +231,8 @@ class MeshService : Service() {
     fun getPeerNamesMap(): Map<String, String> = bleConnectionManager.getPeerNamesMap()
 
     fun setMyUsername(name: String) {
-        val prefs = getSharedPreferences("btchat_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putString("user_display_name", name).apply()
+        val prefs = getSharedPreferences("btchat_prefs", MODE_PRIVATE)
+        prefs.edit { putString("user_display_name", name) }
 
         bleConnectionManager.updateUsername(name)
     }

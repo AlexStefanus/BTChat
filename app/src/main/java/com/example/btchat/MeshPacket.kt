@@ -37,7 +37,7 @@ data class MeshPacket(
                     payload = jsonObject.getString("payload"),
                     timestamp = jsonObject.optLong("timestamp", System.currentTimeMillis())
                 )
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 null
             }
         }

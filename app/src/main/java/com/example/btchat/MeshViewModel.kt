@@ -1,12 +1,15 @@
 package com.example.btchat
 
+import android.annotation.SuppressLint
 import android.app.Application
 import android.bluetooth.BluetoothDevice
 import android.content.Context
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.btchat.data.ContactEntity
 import com.example.btchat.data.MessageEntity
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,7 +44,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
             return try {
                 val p = context.getSharedPreferences(PREFS_PEER_NAMES, Context.MODE_PRIVATE)
                 p.all.mapNotNull { (k, v) -> if (v is String && v.isNotBlank()) k to v else null }.toMap()
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 emptyMap()
             }
         }
@@ -50,7 +53,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
             return try {
                 val p = context.getSharedPreferences(PREFS_MAC_MAPPINGS, Context.MODE_PRIVATE)
                 p.all.mapNotNull { (k, v) -> if (v is String && v.isNotBlank()) k to v else null }.toMap()
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 emptyMap()
             }
         }
@@ -72,6 +75,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     private val _allMessages = MutableStateFlow<List<MessageEntity>>(emptyList())
     val allMessages: StateFlow<List<MessageEntity>> = _allMessages.asStateFlow()
 
+    @SuppressLint("StaticFieldLeak")
     private var meshService: MeshService? = null
     private var messageObservationJob: Job? = null
     private var allMessageObservationJob: Job? = null
@@ -173,14 +177,14 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleDarkMode(enabled: Boolean) {
-        prefs.edit().putBoolean("is_dark_mode", enabled).apply()
+        prefs.edit { putBoolean("is_dark_mode", enabled) }
         _uiState.update { it.copy(isDarkMode = enabled) }
     }
 
     fun updateMyUsername(name: String) {
         val trimmed = name.trim()
         if (trimmed.isNotBlank()) {
-            prefs.edit().putString("user_display_name", trimmed).apply()
+            prefs.edit { putString("user_display_name", trimmed) }
             meshService?.setMyUsername(trimmed)
             _uiState.update { it.copy(myUsername = trimmed) }
         }
@@ -250,7 +254,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
 
         scanTimeoutJob?.cancel()
         scanTimeoutJob = viewModelScope.launch {
-            delay(12000L)
+            delay(12.seconds)
             _uiState.update { it.copy(isScanning = false) }
         }
     }
