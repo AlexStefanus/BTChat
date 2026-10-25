@@ -15,7 +15,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-// UI STATE MODEL SECTION
 data class MeshUiState(
     val isServiceBound: Boolean = false,
     val isConnected: Boolean = false,
@@ -57,7 +56,6 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // STATE VARIABLES SECTION
     private val _uiState = MutableStateFlow(
         MeshUiState(
             isDarkMode = prefs.getBoolean("is_dark_mode", true),
@@ -80,7 +78,6 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     private var contactObservationJob: Job? = null
     private var scanTimeoutJob: Job? = null
 
-    // SERVICE BINDING SECTION
     fun setService(service: MeshService?) {
         meshService = service
 
@@ -175,13 +172,11 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // THEME SELECTION SECTION
     fun toggleDarkMode(enabled: Boolean) {
         prefs.edit().putBoolean("is_dark_mode", enabled).apply()
         _uiState.update { it.copy(isDarkMode = enabled) }
     }
 
-    // USERNAME MANAGEMENT SECTION
     fun updateMyUsername(name: String) {
         val trimmed = name.trim()
         if (trimmed.isNotBlank()) {
@@ -191,7 +186,6 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // MESSAGE OBSERVATION SECTION
     fun setTargetId(targetId: String) {
         _uiState.update { it.copy(currentTargetId = targetId) }
         observeMessages(targetId)
@@ -220,7 +214,6 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // CONTACT OBSERVATION SECTION
     private fun observeContacts() {
         contactObservationJob?.cancel()
         contactObservationJob = viewModelScope.launch {
@@ -230,7 +223,6 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // CONTACT OPERATIONS SECTION
     fun saveContact(nodeId: String, displayName: String) {
         if (nodeId.isNotBlank() && displayName.isNotBlank()) {
             meshService?.saveContact(nodeId, displayName)
@@ -251,7 +243,6 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // MESH SCANNING OPERATIONS SECTION
     fun startScanning() {
         _uiState.update { it.copy(isScanning = true, discoveredDevices = emptyList()) }
         meshService?.startScanning()
@@ -259,7 +250,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
 
         scanTimeoutJob?.cancel()
         scanTimeoutJob = viewModelScope.launch {
-            delay(12000L) // Berhenti scanning setelah 12 detik agar hemat daya baterai
+            delay(12000L)
             _uiState.update { it.copy(isScanning = false) }
         }
     }

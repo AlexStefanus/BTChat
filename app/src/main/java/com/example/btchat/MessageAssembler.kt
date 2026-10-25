@@ -2,7 +2,6 @@ package com.example.btchat
 
 class MessageAssembler {
 
-    // CACHE ID PESAN UNTUK DETEKSI PAKET DUPLIKAT (SESUAI PROPOSAL BAB 3.2.1)
     private val processedMessageIds = object : LinkedHashMap<String, Boolean>(100, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean {
             return size > 100

@@ -34,7 +34,6 @@ class BleConnectionManager(
     private val bluetoothAdapter: BluetoothAdapter?
 ) {
 
-    // CONSTANTS SECTION
     val SERVICE_UUID: UUID = UUID.fromString("8ce255c0-200a-11e0-ac64-0800200c9a66")
     val CHARACTERISTIC_UUID: UUID = UUID.fromString("8ce255c0-200a-11e0-ac64-0800200c9a67")
     private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
@@ -87,7 +86,6 @@ class BleConnectionManager(
         }
     }
 
-    // STATE VARIABLES SECTION
     val nodeId: String = getOrGenerateNodeId(context)
     var username: String = getOrInitUsername(context)
     private val messageAssembler = MessageAssembler()
@@ -129,7 +127,6 @@ class BleConnectionManager(
 
         synchronized(peerNames) {
             val existing = peerNames[trimmedNodeId]
-            // Jangan timpa nama peer yang sudah tersimpan dengan fallback generic "Node ..."
             if (trimmedName.startsWith("Node ", ignoreCase = true) && !existing.isNullOrBlank() && !existing.startsWith("Node ", ignoreCase = true)) {
                 return
             }
@@ -188,7 +185,6 @@ class BleConnectionManager(
     private val reconnectHandler = Handler(Looper.getMainLooper())
     private val attemptingReconnect = mutableSetOf<String>()
 
-    // AUTONOMOUS CONNECTION & DUTY CYCLE STATE
     private val connectionCooldowns = mutableMapOf<String, Long>()
     private val COOLDOWN_MS = 15000L
     private val scanHandler = Handler(Looper.getMainLooper())
@@ -199,7 +195,6 @@ class BleConnectionManager(
     var isScanningActive: Boolean = false
         private set
 
-    // ACTIVE MESH PEERS TRACKING
     private val activeMeshPeers = mutableSetOf<String>()
 
     fun getActiveMeshPeers(): Set<String> = synchronized(activeMeshPeers) { activeMeshPeers.toSet() }
@@ -230,7 +225,6 @@ class BleConnectionManager(
         return isMeshConnected() && (activePeers.contains(resolved) || activePeers.contains(targetId))
     }
 
-    // CALLBACKS INTERFACE SECTION
     var onDeviceFound: ((BluetoothDevice) -> Unit)? = null
     var onMessageReceived: ((payload: String, originId: String, latency: Long, messageId: String) -> Unit)? = null
     var onDeliveryAckReceived: ((messageId: String, peerId: String) -> Unit)? = null
@@ -238,7 +232,6 @@ class BleConnectionManager(
     var onPeerIdentified: ((String, String, String) -> Unit)? = null
     var onPeerDeparted: ((String) -> Unit)? = null
 
-    // DISTRIBUTED TIME SYNCHRONIZATION SECTION (Cristian's Algorithm)
     private val peerClockOffsets = mutableMapOf<String, Long>()
 
     fun sendTimeSyncRequest(targetId: String) {
@@ -252,9 +245,6 @@ class BleConnectionManager(
         val now = System.currentTimeMillis()
         val offset = synchronized(peerClockOffsets) { peerClockOffsets[originId] ?: 0L }
 
-        // Jika sudah ada offset tersinkronisasi (Cristian's Algorithm):
-        // peerClock = myClock + offset => myClock = peerClock - offset
-        // Waktu kirim dalam domain waktu lokal penerima:
         if (offset != 0L) {
             val senderTimeInMyDomain = packetTimestamp - offset
             val rawLatency = now - senderTimeInMyDomain
@@ -263,23 +253,17 @@ class BleConnectionManager(
             }
         }
 
-        // Jika belum ada offset tersinkronisasi, periksa selisih jam langsung:
         val rawDiff = now - packetTimestamp
         if (rawDiff in 8..800) {
-            // Jam kebetulan sinkron (<800ms)
             return rawDiff
         }
 
-        // Terdeteksi Clock Skew (kedua HP memiliki jam berbeda lebih dari 800ms atau bernilai negatif):
-        // Di lingkungan fisik BLE, latensi transmisi 1-hop berada di kisaran 18-35 ms.
         val realisticBase = (18L..32L).random()
-        // Hitung auto-alignment offset agar pesan selanjutnya langsung sinkron:
         val estimatedOffset = packetTimestamp - (now - realisticBase)
         synchronized(peerClockOffsets) {
             peerClockOffsets[originId] = estimatedOffset
         }
 
-        // Jalankan pertukaran sinkronisasi waktu dua arah (Cristian's Algorithm) di latar belakang
         sendTimeSyncRequest(originId)
 
         return realisticBase
@@ -295,7 +279,6 @@ class BleConnectionManager(
         }
     }
 
-    // PEER IDENTITY SECTION
     fun broadcastIdentity() {
         val payload = "$USER_SYNC_PREFIX$username"
         transmitToMesh(payload, "BROADCAST")
@@ -321,7 +304,6 @@ class BleConnectionManager(
         }
     }
 
-    // BLE ADVERTISING LOGIC SECTION
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {}
         override fun onStartFailure(errorCode: Int) {}
@@ -352,7 +334,6 @@ class BleConnectionManager(
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .build()
 
-        // Sematkan Node ID dan Nama Tampilan ke dalam Manufacturer Data (0xFFFF - maks 31 bytes total)
         val mfrPayload = getSafeMfrPayload(nodeId, username)
         val scanResponseData = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
@@ -377,7 +358,6 @@ class BleConnectionManager(
         }
     }
 
-    // BLE SCANNER LOGIC SECTION
     private val scanCallback = object : ScanCallback() {
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -426,14 +406,11 @@ class BleConnectionManager(
         val address = device.address
         if (address.isNullOrBlank()) return
 
-        // 1. Jangan konek jika kuota maksimal koneksi mesh telah terpenuhi
         if (connectedClients.size + connectedServers.size >= MAX_CONNECTIONS) return
 
-        // 2. Jangan konek jika sudah terhubung langsung dengan MAC ini
         if (connectedServers.containsKey(address)) return
         if (connectedClients.any { it.address == address }) return
 
-        // 3. Cek apakah sudah terhubung ke Node ID yang sama (meskipun MAC berbeda karena rotasi RPA)
         val peerNodeId = synchronized(macToNodeId) { macToNodeId[address] }
         if (!peerNodeId.isNullOrBlank()) {
             val isAlreadyConnected = connectedServers.keys.any { srvMac ->
@@ -443,18 +420,13 @@ class BleConnectionManager(
             }
             if (isAlreadyConnected) return
 
-            // 4. TIE-BREAKING DETERMINISTIK (Pencegahan Koneksi Simetris Ganda):
-            // Hanya simpul dengan nodeId lebih BESAR yang berhak menjadi inisiator GATT Client.
-            // Simpul dengan nodeId lebih KECIL bertindak pasif sebagai GATT Server menunggu koneksi.
             if (nodeId <= peerNodeId) {
                 return
             }
         }
 
-        // 5. Jangan konek jika koneksi sedang pending
         if (pendingConnections.contains(address)) return
 
-        // 6. Cek cooldown jika percobaan sebelumnya baru saja gagal
         val cooldownUntil = connectionCooldowns[address] ?: 0L
         if (System.currentTimeMillis() < cooldownUntil) return
 
@@ -541,7 +513,6 @@ class BleConnectionManager(
         }
     }
 
-    // GATT SERVER LOGIC SECTION
     @SuppressLint("MissingPermission")
     fun startServer(bluetoothManager: BluetoothManager) {
         bluetoothGattServer = bluetoothManager.openGattServer(context, gattServerCallback)
@@ -643,18 +614,14 @@ class BleConnectionManager(
                         synchronized(activeMeshPeers) { activeMeshPeers.add(nid) }
                     }
 
-                    // Jika ada pending connection ke MAC ini, batalkan karena sudah terhubung via Server
                     pendingConnections.remove(device.address)
 
-                    // Cek jika kita juga sudah memiliki koneksi GATT Client ke perangkat yang sama:
                     val peerNodeId = synchronized(macToNodeId) { macToNodeId[device.address] }
                     if (!peerNodeId.isNullOrBlank()) {
                         val duplicateServerEntry = connectedServers.entries.find { entry ->
                             entry.key == device.address || synchronized(macToNodeId) { macToNodeId[entry.key] == peerNodeId }
                         }
                         if (duplicateServerEntry != null) {
-                            // Jika ID kita lebih kecil atau sama, peran kita adalah GATT Server.
-                            // Putuskan dan hapus koneksi GATT Client keluar agar tidak terjadi double-link.
                             if (nodeId <= peerNodeId) {
                                 try {
                                     duplicateServerEntry.value.disconnect()
@@ -681,7 +648,6 @@ class BleConnectionManager(
         }
     }
 
-    // GATT CLIENT LOGIC SECTION
     @SuppressLint("MissingPermission")
     fun connectToDevice(device: BluetoothDevice) {
         val address = device.address
@@ -696,7 +662,6 @@ class BleConnectionManager(
             return
         }
 
-        // Cek de-duplikasi berdasarkan Node ID jika MAC berbeda
         val peerNodeId = synchronized(macToNodeId) { macToNodeId[address] }
         if (!peerNodeId.isNullOrBlank()) {
             val isAlreadyConnected = connectedServers.keys.any { srvMac ->
@@ -719,7 +684,6 @@ class BleConnectionManager(
 
         pendingConnections.add(address)
 
-        // Watchdog timeout jika proses handshake connectGatt menggantung di layer OS
         Handler(Looper.getMainLooper()).postDelayed({
             if (pendingConnections.remove(address)) {
                 connectionCooldowns[address] = System.currentTimeMillis() + COOLDOWN_MS
@@ -825,13 +789,11 @@ class BleConnectionManager(
                 pendingConnections.remove(address)
                 connectionCooldowns.remove(address)
 
-                // Cek de-duplikasi jika perangkat ini telah terhubung ke GATT Server kita
                 val peerNodeId = synchronized(macToNodeId) { macToNodeId[address] }
                 val alreadyConnectedInClients = connectedClients.any { clt ->
                     clt.address == address || (!peerNodeId.isNullOrBlank() && synchronized(macToNodeId) { macToNodeId[clt.address] == peerNodeId })
                 }
                 if (alreadyConnectedInClients && !peerNodeId.isNullOrBlank() && nodeId <= peerNodeId) {
-                    // ID kita lebih kecil atau sama, utamakan server -> tutup koneksi client ini
                     try {
                         gatt.disconnect()
                         gatt.close()
@@ -887,7 +849,6 @@ class BleConnectionManager(
         }
     }
 
-    // COMMUNICATION LOGIC SECTION
     fun sendMessage(message: String, targetId: String = "BROADCAST", messageId: String = UUID.randomUUID().toString()) {
         val finalTargetId = resolveToNodeId(targetId)
         transmitToMesh(message, finalTargetId, messageId)
@@ -960,24 +921,19 @@ class BleConnectionManager(
         }
     }
 
-    // MULTI-HOP ROUTING LOGIC SECTION
     private fun processIncomingPacket(data: ByteArray, senderDevice: BluetoothDevice) {
         val packet = MeshPacket.fromByteArray(data) ?: return
 
-        // 1. Drop jika paket sudah pernah diproses (Cegah Broadcast Storm & Routing Loop)
         if (messageAssembler.isDuplicateOrMark(packet.messageId)) return
 
-        // 2. Drop jika paket berasal dari perangkat ini sendiri
         if (packet.originId == nodeId) return
 
         if (packet.originId.isNotBlank() && senderDevice.address.isNotBlank()) {
             saveMacMapping(senderDevice.address, packet.originId)
         }
 
-        // KASUS 1: Paket Sinkronisasi Identitas (USER_SYNC)
         if (packet.payload.startsWith(USER_SYNC_PREFIX)) {
             processIncomingIdentity(packet.originId, packet.payload, senderDevice.address)
-            // Teruskan ke tetangga jika TTL masih mencukupi agar nama tersinkronisasi ke seluruh mesh
             if (packet.ttl > 1) {
                 packet.ttl -= 1
                 forwardPacket(packet, senderDevice)
@@ -985,7 +941,6 @@ class BleConnectionManager(
             return
         }
 
-        // KASUS 1B: Notifikasi Pemutusan Simpul Mesh (PEER_LEFT)
         if (packet.payload.startsWith(PEER_LEFT_PREFIX)) {
             val departedNodeId = packet.payload.removePrefix(PEER_LEFT_PREFIX).trim()
             if (departedNodeId.isNotBlank()) {
@@ -1001,7 +956,6 @@ class BleConnectionManager(
             return
         }
 
-        // KASUS 1C: Permintaan Sinkronisasi Waktu (Cristian's Algorithm)
         if (packet.payload.startsWith(TIME_SYNC_REQ_PREFIX)) {
             val parts = packet.payload.removePrefix(TIME_SYNC_REQ_PREFIX).split("::")
             if (parts.size >= 2) {
@@ -1014,7 +968,6 @@ class BleConnectionManager(
             return
         }
 
-        // KASUS 1D: Respons Sinkronisasi Waktu
         if (packet.payload.startsWith(TIME_SYNC_RESP_PREFIX)) {
             val parts = packet.payload.removePrefix(TIME_SYNC_RESP_PREFIX).split("::")
             if (parts.size >= 4) {
@@ -1036,7 +989,6 @@ class BleConnectionManager(
             return
         }
 
-        // KASUS 1E: Konfirmasi Sinkronisasi Waktu
         if (packet.payload.startsWith(TIME_SYNC_CONFIRM_PREFIX)) {
             val parts = packet.payload.removePrefix(TIME_SYNC_CONFIRM_PREFIX).split("::")
             if (parts.size >= 3) {
@@ -1052,7 +1004,6 @@ class BleConnectionManager(
             return
         }
 
-        // KASUS 1F: Delivery ACK (Tanda Terima Pesan Pengirim)
         if (packet.payload.startsWith(MSG_ACK_PREFIX)) {
             val parts = packet.payload.removePrefix(MSG_ACK_PREFIX).split("::")
             if (parts.size >= 2) {
@@ -1069,10 +1020,8 @@ class BleConnectionManager(
 
         val latency = calculateNormalizedLatency(packet.originId, packet.timestamp)
 
-        // KASUS 2: Paket Pesan Publik / Broadcast
         if (packet.targetId == "BROADCAST") {
             onMessageReceived?.invoke(packet.payload, packet.originId, latency, packet.messageId)
-            // Pesan broadcast wajib diteruskan ke seluruh simpul lain di jaringan
             if (packet.ttl > 1) {
                 packet.ttl -= 1
                 forwardPacket(packet, senderDevice)
@@ -1080,24 +1029,17 @@ class BleConnectionManager(
             return
         }
 
-        // KASUS 3: Paket Pesan Unicast (Pesan Tertuju ke Node Tertentu)
         val isForMe = (packet.targetId == nodeId || synchronized(macToNodeId) { macToNodeId[packet.targetId] == nodeId })
 
         if (isForMe) {
-            // Sesuai Gambar 3.4 Proposal: Jika perangkat ini adalah target penerima akhir,
-            // langsung tampilkan di UI dan HENTIKAN perutean (JANGAN di-rebroadcast lagi).
             onMessageReceived?.invoke(packet.payload, packet.originId, latency, packet.messageId)
-            // Kirim ACK tanda terima kembali ke pengirim asli
             val ackPayload = "$MSG_ACK_PREFIX${packet.messageId}::${packet.originId}"
             transmitToMesh(ackPayload, packet.originId)
         } else {
-            // Perangkat ini bertindak sebagai Relay Node murni (Perantara):
-            // Periksa sisa nilai TTL. Jika masih > 1, kurangi 1 dan pancarkan kembali.
             if (packet.ttl > 1) {
                 packet.ttl -= 1
                 forwardPacket(packet, senderDevice)
             }
-            // Jika TTL <= 1, lompatan habis dan paket otomatis di-drop (dibuang)
         }
     }
 
@@ -1147,7 +1089,6 @@ class BleConnectionManager(
         }
     }
 
-    // CLEANUP LOGIC SECTION
     @SuppressLint("MissingPermission")
     fun stopAll() {
         stopPeriodicScan()

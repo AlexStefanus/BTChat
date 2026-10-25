@@ -105,7 +105,6 @@ import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
-    // VIEWMODEL AND SERVICE CONNECTION SECTION
     private val viewModel: MeshViewModel by viewModels()
 
     private val connection = object : ServiceConnection {
@@ -119,7 +118,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // BLUETOOTH ENABLE PROMPT SECTION
     private val enableBluetoothLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -128,7 +126,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // LIFECYCLE SECTION
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -154,7 +151,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // PERMISSIONS SECTION
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
@@ -213,7 +209,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-// NAVIGATION HOST SECTION
 @Composable
 fun BtChatNavigationApp(viewModel: MeshViewModel) {
     val navController = rememberNavController()
@@ -232,7 +227,6 @@ fun BtChatNavigationApp(viewModel: MeshViewModel) {
     }
 }
 
-// FORMAT TIME HELPER
 fun formatTimestamp(timestamp: Long): String {
     if (timestamp <= 0L) return ""
     val now = System.currentTimeMillis()
@@ -246,7 +240,6 @@ fun formatTimestamp(timestamp: Long): String {
     }
 }
 
-// SAFE BLUETOOTH DEVICE NAME HELPER (Menghindari SecurityException / Lint Warning)
 @SuppressLint("MissingPermission")
 fun getDeviceNameSafely(device: BluetoothDevice): String? {
     return try {
@@ -256,7 +249,6 @@ fun getDeviceNameSafely(device: BluetoothDevice): String? {
     }
 }
 
-// STATUS INDIKATOR PERANGKAT REAKTIF (Bluetooth & Lokasi)
 @Composable
 fun rememberDeviceReadinessState(): Pair<Boolean, String> {
     val context = LocalContext.current
@@ -297,7 +289,6 @@ fun rememberDeviceReadinessState(): Pair<Boolean, String> {
             try {
                 context.unregisterReceiver(receiver)
             } catch (e: Exception) {
-                // Ignore
             }
         }
     }
@@ -318,7 +309,6 @@ fun rememberDeviceReadinessState(): Pair<Boolean, String> {
     return status
 }
 
-// HOME SCREEN SECTION
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
@@ -338,7 +328,6 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
                             fontWeight = FontWeight.Bold,
                             fontSize = 22.sp
                         )
-                        // Indikator Status Perangkat Reaktif (Hijau: Siap Terhubung, Merah: Belum Aktif)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             val dotColor = if (isDeviceReady) MeshConnectedGreen else MeshErrorRed
 
@@ -392,7 +381,6 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
             val activePeers = uiState.activePeers
             val macMap = uiState.macToNodeId
 
-            // Kumpulkan daftar ID percakapan, normalisasikan ke Node ID jika ada di macMap
             val chatSet = mutableSetOf<String>()
             contacts.forEach { chatSet.add(it.nodeId) }
             allMessages.forEach { msg ->
@@ -407,7 +395,6 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
                 chatSet.add(resolvedCurrent)
             }
 
-            // Proposal Bab 3.4.2 Skenario #12: Urutkan kontak berdasarkan waktu pesan terakhir (Descending)
             val sortedChatList = chatSet.toList().sortedByDescending { peerId ->
                 val associatedMacs = macMap.filter { it.value == peerId }.keys
                 val allAliases = (listOf(peerId) + associatedMacs).distinct()
@@ -417,7 +404,6 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
             }
 
             if (sortedChatList.isEmpty()) {
-                // Tampilan Empty State Minimalis (Hanya tulisan "Belum Ada Percakapan")
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
@@ -527,7 +513,6 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
         }
     }
 
-    // DIALOG PEMINDAIAN PERANGKAT (Sesuai Mockup Gambar 3.8)
     if (showScanDialog) {
         AlertDialog(
             onDismissRequest = {
@@ -594,7 +579,6 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
 
                     val peerItems = mutableListOf<PeerItem>()
 
-                    // 1. Simpul BLE Langsung (1-Hop) yang tertangkap antena radio
                     val uniqueDevices = uiState.discoveredDevices.distinctBy { device ->
                         macMap[device.address] ?: device.address
                     }
@@ -610,7 +594,6 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
                         peerItems.add(PeerItem(id = targetChatId, title = titleText, subtitle = subtitleText, device = device, isDirect = true))
                     }
 
-                    // 2. Simpul Mesh yang Terhubung Melalui Perantara (Multi-Hop)
                     uiState.activePeers.forEach { (peerId, peerName) ->
                         if (peerId != uiState.myNodeId && !directNodeIds.contains(peerId)) {
                             val contact = uiState.contacts.find { it.nodeId == peerId }
@@ -684,7 +667,6 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
     }
 }
 
-// SETTINGS & NAMA SCREEN (Sesuai Mockup Gambar 3.7)
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(viewModel: MeshViewModel, navController: NavController) {
@@ -757,7 +739,6 @@ fun SettingsScreen(viewModel: MeshViewModel, navController: NavController) {
 
                 Spacer(modifier = Modifier.height(24.dp))
 
-                // Card Pengaturan Tema (Dark / Light Mode)
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -792,7 +773,6 @@ fun SettingsScreen(viewModel: MeshViewModel, navController: NavController) {
                 }
             }
 
-            // Tombol Simpan Full-Width (Sesuai Mockup Gambar 3.7)
             Button(
                 onClick = {
                     if (nameInput.isBlank()) {
@@ -818,7 +798,6 @@ fun SettingsScreen(viewModel: MeshViewModel, navController: NavController) {
     }
 }
 
-// CHAT SCREEN SECTION (Sesuai Mockup Gambar 3.9)
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavController) {
@@ -836,7 +815,6 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
     val activeName = uiState.activePeers[resolvedNodeId] ?: uiState.activePeers[targetId]
     val displayName = contactName ?: activeName ?: (if (resolvedNodeId.length <= 8) "Node $resolvedNodeId" else resolvedNodeId)
 
-    // Deteksi reaktif status keterhubungan simpul tujuan di jaringan mesh
     val (isDeviceReady, _) = rememberDeviceReadinessState()
     val isTargetConnected = isDeviceReady && (
         viewModel.isTargetConnected(targetId) || (
@@ -974,7 +952,6 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                     .padding(horizontal = 12.dp),
                 reverseLayout = false
             ) {
-                // Pemisah Sesi Waktu ("Hari Ini" sesuai Mockup Gambar 3.9)
                 item {
                     Box(
                         modifier = Modifier
@@ -1060,7 +1037,6 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                 }
             }
 
-            // INPUT ROW SECTION (Sesuai Mockup Chat Bar)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1116,7 +1092,6 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
         }
     }
 
-    // DIALOG SIMPAN KONTAK
     if (showSaveContactDialog) {
         AlertDialog(
             onDismissRequest = { showSaveContactDialog = false },
@@ -1154,7 +1129,6 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
         )
     }
 
-    // DIALOG KONFIRMASI HAPUS PERCAKAPAN
     if (showDeleteConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirmDialog = false },
@@ -1181,7 +1155,6 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
         )
     }
 
-    // DIALOG INFORMASI PAKET MESH (Fitur Presentasi Sidang)
     selectedMessageForInfo?.let { message ->
         AlertDialog(
             onDismissRequest = { selectedMessageForInfo = null },

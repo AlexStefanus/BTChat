@@ -11,7 +11,6 @@ data class MeshPacket(
     val payload: String,
     val timestamp: Long = System.currentTimeMillis()
 ) {
-    // SERIALIZATION SECTION
     fun toByteArray(): ByteArray {
         val jsonObject = JSONObject()
         jsonObject.put("messageId", messageId)
@@ -24,7 +23,6 @@ data class MeshPacket(
         return jsonObject.toString().toByteArray(Charsets.UTF_8)
     }
 
-    // DESERIALIZATION SECTION
     companion object {
         fun fromByteArray(data: ByteArray): MeshPacket? {
             return try {
