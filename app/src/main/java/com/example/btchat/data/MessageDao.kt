@@ -24,6 +24,12 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE targetId IN (:ids) OR senderId IN (:ids) OR targetId = 'BROADCAST' ORDER BY timestamp ASC")
     fun getMessagesForConversation(ids: List<String>): Flow<List<MessageEntity>>
 
+    @Query("SELECT * FROM messages WHERE messageId = :messageId LIMIT 1")
+    suspend fun getMessageById(messageId: String): MessageEntity?
+
+    @Query("UPDATE messages SET latency = :latency WHERE messageId = :messageId")
+    suspend fun updateMessageLatency(messageId: String, latency: Long)
+
     // DELETE OPERATIONS SECTION
     @Query("DELETE FROM messages WHERE targetId IN (:ids) OR senderId IN (:ids)")
     suspend fun deleteConversation(ids: List<String>)

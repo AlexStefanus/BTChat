@@ -605,7 +605,7 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
                         val activeName = peerNodeId?.let { uiState.activePeers[it] }
                         val rawDeviceName = getDeviceNameSafely(device)
                         val titleText = contact?.displayName ?: activeName ?: (rawDeviceName ?: if (peerNodeId != null) "Node $peerNodeId" else "Perangkat Sekitar")
-                        val subtitleText = if (peerNodeId != null) "Koneksi Langsung $peerNodeId" else device.address
+                        val subtitleText = if (peerNodeId != null) "Koneksi Langsung • $peerNodeId" else device.address
                         val targetChatId = peerNodeId ?: device.address
                         peerItems.add(PeerItem(id = targetChatId, title = titleText, subtitle = subtitleText, device = device, isDirect = true))
                     }
@@ -1222,7 +1222,7 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (!message.isFromMe) {
+                    if (message.latency > 0L) {
                         Spacer(modifier = Modifier.height(4.dp))
                         val isCompliant = message.latency < 500
                         Text(
@@ -1230,6 +1230,13 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.SemiBold,
                             color = if (isCompliant) MeshConnectedGreen else MeshSearchingYellow
+                        )
+                    } else if (message.isFromMe) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Status: Menunggu konfirmasi penerimaan...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
