@@ -601,7 +601,7 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
 
                     if (peerItems.isEmpty()) {
                         Text(
-                            text = if (uiState.isScanning) "Mendeteksi sinyal BLE dan simpul mesh..." else "Tidak ada perangkat ditemukan di sekitar atau di mesh. Pastikan Bluetooth perangkat lain aktif.",
+                            text = if (uiState.isScanning) "Mendeteksi sinyal BLE dari perangkat di sekitar" else "Tidak ada perangkat yang ditemukan. Pastikan Bluetooth perangkat lain aktif.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(vertical = 12.dp)
