@@ -18,10 +18,10 @@ interface MessageDao {
     @Query("SELECT * FROM messages ORDER BY timestamp ASC")
     fun getAllMessages(): Flow<List<MessageEntity>>
 
-    @Query("SELECT * FROM messages WHERE targetId = :targetId OR senderId = :targetId OR targetId = 'BROADCAST' ORDER BY timestamp ASC")
+    @Query("SELECT * FROM messages WHERE targetId = :targetId OR senderId = :targetId ORDER BY timestamp ASC")
     fun getMessagesForConversation(targetId: String): Flow<List<MessageEntity>>
 
-    @Query("SELECT * FROM messages WHERE targetId IN (:ids) OR senderId IN (:ids) OR targetId = 'BROADCAST' ORDER BY timestamp ASC")
+    @Query("SELECT * FROM messages WHERE targetId IN (:ids) OR senderId IN (:ids) ORDER BY timestamp ASC")
     fun getMessagesForConversation(ids: List<String>): Flow<List<MessageEntity>>
 
     // DELETE OPERATIONS SECTION
@@ -31,7 +31,7 @@ interface MessageDao {
     @Query("DELETE FROM messages")
     suspend fun clearAllMessages()
 
-    // MIGRATION OPERATIONS SECTION (Mencegah pesan tertinggal di MAC acak)
+    // MIGRATION OPERATIONS SECTION
     @Query("UPDATE messages SET targetId = :nodeId WHERE targetId = :macAddress")
     suspend fun migrateMacTargetToNodeId(macAddress: String, nodeId: String)
 

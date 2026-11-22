@@ -13,9 +13,11 @@ import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -77,6 +79,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,7 +94,6 @@ import androidx.navigation.NavController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
-import com.example.btchat.data.MessageEntity
 import com.example.btchat.ui.theme.BTChatTheme
 import com.example.btchat.ui.theme.DarkTopBarBackground
 import com.example.btchat.ui.theme.DateBadgeBackground
@@ -105,7 +107,10 @@ import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
+    // SERVICE BINDING AND PERMISSION STATE SECTION
     private val viewModel: MeshViewModel by viewModels()
+    private val showPermissionWarningDialog = mutableStateOf(false)
+    private val showBluetoothEnableDialog = mutableStateOf(false)
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(className: ComponentName, service: IBinder) {
@@ -121,25 +126,128 @@ class MainActivity : ComponentActivity() {
     private val enableBluetoothLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == RESULT_OK) {
+        if (result.resultCode == RESULT_OK || isBluetoothEnabled()) {
+            showBluetoothEnableDialog.value = false
             startAndBindMeshService()
+        } else {
+            showBluetoothEnableDialog.value = true
         }
     }
 
+    private val requestPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        if (areCorePermissionsGranted()) {
+            showPermissionWarningDialog.value = false
+            checkAndEnableBluetooth()
+        } else {
+            showPermissionWarningDialog.value = true
+        }
+    }
+
+    // ACTIVITY LIFECYCLE SECTION
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             val uiState by viewModel.uiState.collectAsState()
+            val showPermDialog by showPermissionWarningDialog
+            val showBtDialog by showBluetoothEnableDialog
+
             BTChatTheme(darkTheme = uiState.isDarkMode) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
                     BtChatNavigationApp(viewModel)
+
+                    if (showPermDialog) {
+                        AlertDialog(
+                            onDismissRequest = {},
+                            shape = RoundedCornerShape(20.dp),
+                            title = {
+                                Text(
+                                    text = "Izin Akses Diperlukan",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            },
+                            text = {
+                                Text(
+                                    text = "BTChat membutuhkan izin Lokasi dan Bluetooth agar dapat memindai perangkat sekitar dan membentuk jaringan BLE Mesh. Silakan berikan izin untuk melanjutkan."
+                                )
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        showPermissionWarningDialog.value = false
+                                        requestBluetoothPermissions()
+                                    }
+                                ) {
+                                    Text("Minta Ulang Izin")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(
+                                    onClick = {
+                                        val intent = Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.fromParts("package", packageName, null)
+                                        )
+                                        startActivity(intent)
+                                    }
+                                ) {
+                                    Text("Buka Pengaturan")
+                                }
+                            }
+                        )
+                    }
+
+                    if (showBtDialog) {
+                        AlertDialog(
+                            onDismissRequest = {},
+                            shape = RoundedCornerShape(20.dp),
+                            title = {
+                                Text(
+                                    text = "Bluetooth Tidak Aktif",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            },
+                            text = {
+                                Text(
+                                    text = "Fitur Bluetooth wajib diaktifkan agar perangkat dapat terhubung ke jaringan multi-hop BLE. Aktifkan Bluetooth sekarang?"
+                                )
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        showBluetoothEnableDialog.value = false
+                                        checkAndEnableBluetooth()
+                                    }
+                                ) {
+                                    Text("Aktifkan Bluetooth")
+                                }
+                            }
+                        )
+                    }
                 }
             }
         }
-        requestBluetoothPermissions()
+
+        if (savedInstanceState == null) {
+            requestBluetoothPermissions()
+        } else if (areCorePermissionsGranted() && isBluetoothEnabled()) {
+            startAndBindMeshService()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (showPermissionWarningDialog.value && areCorePermissionsGranted()) {
+            showPermissionWarningDialog.value = false
+            checkAndEnableBluetooth()
+        } else if (showBluetoothEnableDialog.value && areCorePermissionsGranted() && isBluetoothEnabled()) {
+            showBluetoothEnableDialog.value = false
+            startAndBindMeshService()
+        }
     }
 
     override fun onDestroy() {
@@ -151,26 +259,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val requestPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        val allGranted = permissions.entries.all { it.value }
-        if (allGranted) {
-            checkAndEnableBluetooth()
+    // PERMISSION AND BLUETOOTH INITIALIZATION SECTION
+    private fun getCorePermissions(): List<String> {
+        val core = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            core.add(Manifest.permission.BLUETOOTH_SCAN)
+            core.add(Manifest.permission.BLUETOOTH_CONNECT)
+            core.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+        }
+        return core
+    }
+
+    private fun areCorePermissionsGranted(): Boolean {
+        return getCorePermissions().all {
+            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
         }
     }
 
+    private fun isBluetoothEnabled(): Boolean {
+        val bluetoothManager = getSystemService(BluetoothManager::class.java)
+        return bluetoothManager?.adapter?.isEnabled == true
+    }
+
     private fun requestBluetoothPermissions() {
-        val permissionsToRequest = mutableListOf(
-            Manifest.permission.ACCESS_FINE_LOCATION
-        )
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            permissionsToRequest.add(Manifest.permission.BLUETOOTH_SCAN)
-            permissionsToRequest.add(Manifest.permission.BLUETOOTH_CONNECT)
-            permissionsToRequest.add(Manifest.permission.BLUETOOTH_ADVERTISE)
-        }
-
+        val permissionsToRequest = getCorePermissions().toMutableList()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             permissionsToRequest.add(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -179,7 +291,7 @@ class MainActivity : ComponentActivity() {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
 
-        if (missingPermissions.isEmpty()) {
+        if (missingPermissions.isEmpty() || areCorePermissionsGranted()) {
             checkAndEnableBluetooth()
         } else {
             requestPermissionLauncher.launch(missingPermissions.toTypedArray())
@@ -187,10 +299,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun checkAndEnableBluetooth() {
-        val bluetoothManager = getSystemService(BluetoothManager::class.java)
-        val bluetoothAdapter = bluetoothManager?.adapter
-
-        if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
+        if (!isBluetoothEnabled()) {
             val enableBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
             enableBluetoothLauncher.launch(enableBtIntent)
         } else {
@@ -205,6 +314,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+// NAVIGATION AND HELPER FUNCTIONS SECTION
 @Composable
 fun BtChatNavigationApp(viewModel: MeshViewModel) {
     val navController = rememberNavController()
@@ -257,7 +367,7 @@ fun rememberDeviceReadinessState(): Pair<Boolean, String> {
             locationManager?.isLocationEnabled == true
         } else {
             locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true ||
-            locationManager?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
+                    locationManager?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
         }
 
         return when {
@@ -305,12 +415,13 @@ fun rememberDeviceReadinessState(): Pair<Boolean, String> {
     return status
 }
 
+// HOME AND DEVICE SCANNER SCREEN SECTION
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
     val uiState by viewModel.uiState.collectAsState()
     val allMessages by viewModel.allMessages.collectAsState()
-    var showScanDialog by remember { mutableStateOf(false) }
+    var showScanDialog by rememberSaveable { mutableStateOf(false) }
 
     val (isDeviceReady, statusText) = rememberDeviceReadinessState()
 
@@ -663,12 +774,13 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
     }
 }
 
+// SETTINGS SCREEN SECTION
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(viewModel: MeshViewModel, navController: NavController) {
     val uiState by viewModel.uiState.collectAsState()
-    var nameInput by remember { mutableStateOf(uiState.myUsername) }
-    var isError by remember { mutableStateOf(false) }
+    var nameInput by rememberSaveable { mutableStateOf(uiState.myUsername) }
+    var isError by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
 
     LaunchedEffect(uiState.myUsername) {
@@ -794,17 +906,22 @@ fun SettingsScreen(viewModel: MeshViewModel, navController: NavController) {
     }
 }
 
+// CHAT CONVERSATION SCREEN SECTION
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavController) {
     val uiState by viewModel.uiState.collectAsState()
     val messages by viewModel.messages.collectAsState()
-    var messageInput by remember { mutableStateOf("") }
-    var showSaveContactDialog by remember { mutableStateOf(false) }
-    var showDeleteConfirmDialog by remember { mutableStateOf(false) }
-    var contactNameInput by remember { mutableStateOf("") }
-    var selectedMessageForInfo by remember { mutableStateOf<MessageEntity?>(null) }
+    var messageInput by rememberSaveable { mutableStateOf("") }
+    var showSaveContactDialog by rememberSaveable { mutableStateOf(false) }
+    var showDeleteConfirmDialog by rememberSaveable { mutableStateOf(false) }
+    var contactNameInput by rememberSaveable { mutableStateOf("") }
+    var selectedMessageForInfoId by rememberSaveable { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
+
+    val selectedMessageForInfo = remember(messages, selectedMessageForInfoId) {
+        selectedMessageForInfoId?.let { id -> messages.find { it.messageId == id } }
+    }
 
     val resolvedNodeId = uiState.macToNodeId[targetId] ?: targetId
     val contactName = uiState.contacts.find { it.nodeId == resolvedNodeId || it.nodeId == targetId }?.displayName
@@ -813,15 +930,15 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
 
     val (isDeviceReady, _) = rememberDeviceReadinessState()
     val isTargetConnected = isDeviceReady && (
-        viewModel.isTargetConnected(targetId) || (
-            uiState.isConnected && (
-                targetId == "BROADCAST" ||
-                uiState.activePeers.containsKey(resolvedNodeId) ||
-                uiState.activePeers.containsKey(targetId) ||
-                uiState.discoveredDevices.any { it.address == targetId || uiState.macToNodeId[it.address] == resolvedNodeId }
+            viewModel.isTargetConnected(targetId) || (
+                    uiState.isConnected && (
+                            targetId == "BROADCAST" ||
+                                    uiState.activePeers.containsKey(resolvedNodeId) ||
+                                    uiState.activePeers.containsKey(targetId) ||
+                                    uiState.discoveredDevices.any { it.address == targetId || uiState.macToNodeId[it.address] == resolvedNodeId }
+                            )
+                    )
             )
-        )
-    )
 
     LaunchedEffect(targetId) {
         viewModel.setTargetId(targetId)
@@ -999,7 +1116,7 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                             color = bubbleColor,
                             modifier = if (!isMine) {
                                 Modifier.clickable {
-                                    selectedMessageForInfo = msg
+                                    selectedMessageForInfoId = msg.messageId
                                 }
                             } else {
                                 Modifier
@@ -1157,7 +1274,7 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
 
     selectedMessageForInfo?.let { message ->
         AlertDialog(
-            onDismissRequest = { selectedMessageForInfo = null },
+            onDismissRequest = { selectedMessageForInfoId = null },
             shape = RoundedCornerShape(20.dp),
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1208,7 +1325,7 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                 }
             },
             confirmButton = {
-                TextButton(onClick = { selectedMessageForInfo = null }) {
+                TextButton(onClick = { selectedMessageForInfoId = null }) {
                     Text("Tutup", fontWeight = FontWeight.Bold)
                 }
             }
