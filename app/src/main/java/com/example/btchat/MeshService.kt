@@ -76,15 +76,18 @@ class MeshService : Service() {
             bleConnectionManager.username = savedName
         }
 
-        bleConnectionManager.onMessageReceived = { payload, originId, latency, messageId ->
+        bleConnectionManager.onMessageReceived = { payload, originId, latency, messageId, sentTimestamp, receivedTimestamp, initialTtl, finalTtl ->
             val incomingMessage = MessageEntity(
                 messageId = messageId.ifBlank { UUID.randomUUID().toString() },
                 senderId = originId,
                 targetId = bleConnectionManager.nodeId,
                 isFromMe = false,
                 payload = payload,
-                timestamp = System.currentTimeMillis(),
-                latency = latency
+                timestamp = receivedTimestamp,
+                sentTimestamp = sentTimestamp,
+                latency = latency,
+                initialTtl = initialTtl,
+                finalTtl = finalTtl
             )
             serviceScope.launch {
                 messageDao.insertMessage(incomingMessage)
@@ -154,24 +157,30 @@ class MeshService : Service() {
         }
 
         val messageId = UUID.randomUUID().toString()
+        val sentAt = System.currentTimeMillis()
         val outgoingMessage = MessageEntity(
             messageId = messageId,
             senderId = bleConnectionManager.nodeId,
             targetId = resolvedTargetId,
             isFromMe = true,
             payload = safeMessage,
-            timestamp = System.currentTimeMillis(),
-            latency = 0L
+            timestamp = sentAt,
+            sentTimestamp = sentAt,
+            latency = 0L,
+            initialTtl = bleConnectionManager.DEFAULT_TTL,
+            finalTtl = bleConnectionManager.DEFAULT_TTL
         )
         serviceScope.launch {
             messageDao.insertMessage(outgoingMessage)
         }
-        bleConnectionManager.sendMessage(safeMessage, resolvedTargetId, messageId)
+        bleConnectionManager.sendMessage(safeMessage, resolvedTargetId, messageId, sentAt)
     }
 
     fun isConnected(): Boolean = bleConnectionManager.isMeshConnected()
 
     fun isNodeConnected(targetId: String): Boolean = bleConnectionManager.isNodeConnected(targetId)
+
+    fun getReachablePeers(): Set<String> = bleConnectionManager.getActiveMeshPeers()
 
     fun getAllMessages(): Flow<List<MessageEntity>> {
         return messageDao.getAllMessages()
@@ -195,15 +204,19 @@ class MeshService : Service() {
         onDeviceFound: (BluetoothDevice) -> Unit,
         onConnectionStateChanged: (Boolean, String) -> Unit,
         onPeerIdentified: (String, String, String) -> Unit,
-        onPeerDeparted: (String) -> Unit
+        onPeerDeparted: (String) -> Unit,
+        onReachablePeersChanged: (Set<String>) -> Unit
     ) {
         bleConnectionManager.onDeviceFound = onDeviceFound
         bleConnectionManager.onConnectionStateChanged = onConnectionStateChanged
         bleConnectionManager.onPeerDeparted = onPeerDeparted
+        bleConnectionManager.onReachablePeersChanged = onReachablePeersChanged
         bleConnectionManager.onPeerIdentified = { peerId, peerName, macAddress ->
-            serviceScope.launch {
-                messageDao.migrateMacTargetToNodeId(macAddress, peerId)
-                messageDao.migrateMacSenderToNodeId(macAddress, peerId)
+            if (macAddress.isNotBlank()) {
+                serviceScope.launch {
+                    messageDao.migrateMacTargetToNodeId(macAddress, peerId)
+                    messageDao.migrateMacSenderToNodeId(macAddress, peerId)
+                }
             }
             onPeerIdentified.invoke(peerId, peerName, macAddress)
         }

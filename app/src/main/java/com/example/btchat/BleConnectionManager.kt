@@ -12,6 +12,7 @@ import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
@@ -39,12 +40,13 @@ class BleConnectionManager(
     val SERVICE_UUID: UUID = UUID.fromString("8ce255c0-200a-11e0-ac64-0800200c9a66")
     val CHARACTERISTIC_UUID: UUID = UUID.fromString("8ce255c0-200a-11e0-ac64-0800200c9a67")
     private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-    private val MAX_CONNECTIONS = 4
-    private val RECONNECT_DELAY_MS = 5000L
+    private val MAX_CONNECTIONS = 5
+    private val RECONNECT_DELAY_MS = 4000L
     val MAX_PAYLOAD_LENGTH = 150
-    private val DEFAULT_TTL = 3
+    val DEFAULT_TTL = 3
     private val USER_SYNC_PREFIX = "USER_SYNC::"
     private val PEER_LEFT_PREFIX = "PEER_LEFT::"
+    private val MESH_PROBE_PREFIX = "MESH_PROBE::"
     private val TIME_SYNC_REQ_PREFIX = "TS_REQ::"
     private val TIME_SYNC_RESP_PREFIX = "TS_RESP::"
     private val TIME_SYNC_CONFIRM_PREFIX = "TS_CONFIRM::"
@@ -148,7 +150,7 @@ class BleConnectionManager(
     fun saveMacMapping(macAddress: String, nodeId: String) {
         val trimmedMac = macAddress.trim()
         val trimmedNodeId = nodeId.trim()
-        if (trimmedMac.isBlank() || trimmedNodeId.isBlank()) return
+        if (trimmedMac.isBlank() || trimmedNodeId.isBlank() || trimmedNodeId == this.nodeId) return
 
         synchronized(macToNodeId) {
             macToNodeId[trimmedMac] = trimmedNodeId
@@ -178,60 +180,131 @@ class BleConnectionManager(
     fun getPeerNamesMap(): Map<String, String> = synchronized(peerNames) { peerNames.toMap() }
 
     // CONNECTION STATE AND CALLBACKS SECTION
+    private val connectionLock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var bluetoothGattServer: BluetoothGattServer? = null
-    private val connectedClients = mutableSetOf<BluetoothDevice>()
+    private val connectedClients = mutableMapOf<String, BluetoothDevice>()
     private val connectedServers = mutableMapOf<String, BluetoothGatt>()
     private val pendingConnections = mutableSetOf<String>()
+    private val pendingGattMap = mutableMapOf<String, BluetoothGatt>()
+    private val mtuPendingAddresses = mutableSetOf<String>()
+    private val attemptingReconnect = mutableSetOf<String>()
+    private val firstSeenPeers = mutableMapOf<String, Long>()
     private val bluetoothLeScanner get() = bluetoothAdapter?.bluetoothLeScanner
     private val bluetoothLeAdvertiser get() = bluetoothAdapter?.bluetoothLeAdvertiser
-    private val reconnectHandler = Handler(Looper.getMainLooper())
-    private val attemptingReconnect = mutableSetOf<String>()
 
     private val connectionCooldowns = mutableMapOf<String, Long>()
-    private val COOLDOWN_MS = 15000L
-    private val scanHandler = Handler(Looper.getMainLooper())
+    private val COOLDOWN_MS = 3000L
+    private val TIE_BREAKER_FALLBACK_MS = 5000L
     private val SCAN_PERIOD_MS = 10000L
-    private val SCAN_PAUSE_MS = 4000L
+    private val SCAN_PAUSE_MS = 2000L
     private var isPeriodicScanActive: Boolean = false
+    private var isAdvertisingActive: Boolean = false
+    private var isServiceActive: Boolean = false
 
+    @Volatile
     var isScanningActive: Boolean = false
         private set
 
-    private val activeMeshPeers = mutableSetOf<String>()
+    // Reachable mesh peers: nodeId -> last seen timestamp (ms)
+    private val activeMeshPeers = mutableMapOf<String, Long>()
+    private val HEARTBEAT_INTERVAL_MS = 5000L
+    private val PEER_REACHABLE_TIMEOUT_MS = 12000L
+    private val DIRECT_DROP_GRACE_MS = 3000L
+    private var lastIdentityBroadcastAt = 0L
+    private var lastProbeBroadcastAt = 0L
 
-    fun getActiveMeshPeers(): Set<String> = synchronized(activeMeshPeers) { activeMeshPeers.toSet() }
+    // Per-link BLE write/notify queues so burst packets don't drop with ERROR_BUSY
+    private val clientWriteQueues = mutableMapOf<String, ArrayDeque<ByteArray>>()
+    private val clientWriteInFlight = mutableSetOf<String>()
+    private val serverNotifyQueues = mutableMapOf<String, ArrayDeque<ByteArray>>()
+    private val serverNotifyInFlight = mutableSetOf<String>()
+    private val MAX_QUEUE_SIZE = 20
+    private val WRITE_INFLIGHT_TIMEOUT_MS = 250L
 
-    fun isMeshConnected(): Boolean = connectedClients.isNotEmpty() || connectedServers.isNotEmpty()
+    private fun totalConnectionCount(): Int = synchronized(connectionLock) {
+        connectedClients.size + connectedServers.size
+    }
+
+    fun getActiveMeshPeers(): Set<String> {
+        val now = System.currentTimeMillis()
+        val result = getDirectlyConnectedNodeIds().toMutableSet()
+        if (isMeshConnected()) {
+            synchronized(activeMeshPeers) {
+                val iterator = activeMeshPeers.entries.iterator()
+                while (iterator.hasNext()) {
+                    val entry = iterator.next()
+                    if (now - entry.value <= PEER_REACHABLE_TIMEOUT_MS) {
+                        result.add(entry.key)
+                    } else if (!result.contains(entry.key)) {
+                        iterator.remove()
+                    }
+                }
+            }
+        }
+        result.remove(nodeId)
+        return result
+    }
+
+    fun isMeshConnected(): Boolean = synchronized(connectionLock) {
+        connectedClients.isNotEmpty() || connectedServers.isNotEmpty()
+    }
 
     fun getDirectlyConnectedNodeIds(): Set<String> {
+        val clientAddrs: List<String>
+        val serverAddrs: List<String>
+        synchronized(connectionLock) {
+            clientAddrs = connectedClients.keys.toList()
+            serverAddrs = connectedServers.keys.toList()
+        }
         val result = mutableSetOf<String>()
         synchronized(macToNodeId) {
-            connectedClients.forEach { dev ->
-                val nid = macToNodeId[dev.address] ?: dev.address
-                result.add(nid)
+            clientAddrs.forEach { addr ->
+                result.add(macToNodeId[addr] ?: addr)
             }
-            connectedServers.keys.forEach { addr ->
-                val nid = macToNodeId[addr] ?: addr
-                result.add(nid)
+            serverAddrs.forEach { addr ->
+                result.add(macToNodeId[addr] ?: addr)
             }
         }
         return result
     }
 
+    private fun isPeerDirectlyConnected(peerNodeId: String): Boolean {
+        return getDirectlyConnectedNodeIds().contains(peerNodeId)
+    }
+
     fun isNodeConnected(targetId: String): Boolean {
         if (targetId == "BROADCAST") return isMeshConnected()
         val resolved = resolveToNodeId(targetId)
-        val directNodes = getDirectlyConnectedNodeIds()
-        if (directNodes.contains(resolved) || directNodes.contains(targetId)) return true
-        val activePeers = getActiveMeshPeers()
-        return isMeshConnected() && (activePeers.contains(resolved) || activePeers.contains(targetId))
+        val reachable = getActiveMeshPeers()
+        return isMeshConnected() && (reachable.contains(resolved) || reachable.contains(targetId))
     }
 
     var onDeviceFound: ((BluetoothDevice) -> Unit)? = null
-    var onMessageReceived: ((payload: String, originId: String, latency: Long, messageId: String) -> Unit)? = null
+    var onMessageReceived: ((payload: String, originId: String, latency: Long, messageId: String, sentTimestamp: Long, receivedTimestamp: Long, initialTtl: Int, finalTtl: Int) -> Unit)? = null
     var onConnectionStateChanged: ((Boolean, String) -> Unit)? = null
     var onPeerIdentified: ((String, String, String) -> Unit)? = null
     var onPeerDeparted: ((String) -> Unit)? = null
+    var onReachablePeersChanged: ((Set<String>) -> Unit)? = null
+
+    private fun markPeerReachable(peerId: String) {
+        if (peerId.isBlank() || peerId == nodeId) return
+        val changed: Boolean
+        synchronized(activeMeshPeers) {
+            val prev = activeMeshPeers.put(peerId, System.currentTimeMillis())
+            changed = (prev == null)
+        }
+        if (changed) {
+            notifyReachablePeers()
+        }
+    }
+
+    private fun notifyReachablePeers() {
+        val snapshot = getActiveMeshPeers()
+        mainHandler.post {
+            onReachablePeersChanged?.invoke(snapshot)
+        }
+    }
 
     // TIME SYNCHRONIZATION AND LATENCY SECTION
     private val peerClockOffsets = mutableMapOf<String, Long>()
@@ -244,19 +317,22 @@ class BleConnectionManager(
         transmitToMesh(payload, resolvedTarget)
     }
 
-    fun calculateNormalizedLatency(originId: String, packetTimestamp: Long): Long {
-        val now = System.currentTimeMillis()
+    fun calculateNormalizedLatency(
+        originId: String,
+        packetTimestamp: Long,
+        receivedTimestamp: Long = System.currentTimeMillis()
+    ): Long {
         val calibratedOffset = synchronized(peerClockOffsets) { peerClockOffsets[originId] }
 
         if (calibratedOffset != null) {
             val senderTimeInMyDomain = packetTimestamp - calibratedOffset
-            val rawLatency = now - senderTimeInMyDomain
+            val rawLatency = receivedTimestamp - senderTimeInMyDomain
             return rawLatency.coerceAtLeast(1L)
         }
 
         sendTimeSyncRequest(originId)
 
-        val rawDiff = now - packetTimestamp
+        val rawDiff = receivedTimestamp - packetTimestamp
         return if (rawDiff > 0L) rawDiff else 1L
     }
 
@@ -265,40 +341,62 @@ class BleConnectionManager(
         if (!isConnected) {
             synchronized(activeMeshPeers) { activeMeshPeers.clear() }
         }
-        Handler(Looper.getMainLooper()).post {
+        val reachableSnapshot = getActiveMeshPeers()
+        mainHandler.post {
             onConnectionStateChanged?.invoke(isConnected, targetAddress)
+            onReachablePeersChanged?.invoke(reachableSnapshot)
         }
     }
 
-    fun broadcastIdentity() {
+    fun broadcastIdentity(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastIdentityBroadcastAt < 1200L) return
+        if (!isMeshConnected()) return
+        lastIdentityBroadcastAt = now
         val payload = "$USER_SYNC_PREFIX$username"
         transmitToMesh(payload, "BROADCAST")
     }
 
-    private fun processIncomingIdentity(originId: String, payload: String, deviceAddress: String) {
+    private fun sendMeshProbe(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastProbeBroadcastAt < 1200L) return
+        if (!isMeshConnected()) return
+        lastProbeBroadcastAt = now
+        transmitToMesh("$MESH_PROBE_PREFIX$nodeId", "BROADCAST")
+    }
+
+    private fun processIncomingIdentity(originId: String, payload: String, directDeviceAddress: String) {
         val peerName = payload.removePrefix(USER_SYNC_PREFIX).trim()
         val finalPeerName = if (peerName.isNotEmpty()) peerName else "Node $originId"
 
         savePeerName(originId, finalPeerName)
-        saveMacMapping(deviceAddress, originId)
-
-        synchronized(activeMeshPeers) {
-            activeMeshPeers.add(originId)
+        if (directDeviceAddress.isNotBlank()) {
+            saveMacMapping(directDeviceAddress, originId)
         }
 
-        sendTimeSyncRequest(originId)
+        markPeerReachable(originId)
+
+        val hasOffset = synchronized(peerClockOffsets) { peerClockOffsets.containsKey(originId) }
+        if (!hasOffset) {
+            sendTimeSyncRequest(originId)
+        }
 
         val resolvedName = synchronized(peerNames) { peerNames[originId] ?: finalPeerName }
 
-        Handler(Looper.getMainLooper()).post {
-            onPeerIdentified?.invoke(originId, resolvedName, deviceAddress)
+        mainHandler.post {
+            onPeerIdentified?.invoke(originId, resolvedName, directDeviceAddress)
         }
     }
 
-    // BLE ADVERTISING AND SCANNING SECTION
+    // BLE ADVERTISING, SCANNING, AND HEARTBEAT SECTION
     private val advertiseCallback = object : AdvertiseCallback() {
-        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {}
-        override fun onStartFailure(errorCode: Int) {}
+        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+            isAdvertisingActive = true
+        }
+
+        override fun onStartFailure(errorCode: Int) {
+            isAdvertisingActive = false
+        }
     }
 
     private fun getSafeMfrPayload(nodeId: String, username: String): ByteArray {
@@ -315,7 +413,9 @@ class BleConnectionManager(
     @SuppressLint("MissingPermission")
     private fun startAdvertising() {
         if (bluetoothAdapter?.isEnabled != true) return
-        if (connectedClients.size + connectedServers.size >= MAX_CONNECTIONS) return
+        if (totalConnectionCount() >= MAX_CONNECTIONS) return
+        if (isAdvertisingActive) return
+
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
@@ -336,12 +436,14 @@ class BleConnectionManager(
         try {
             bluetoothLeAdvertiser?.startAdvertising(settings, mainData, scanResponseData, advertiseCallback)
         } catch (e: Exception) {
+            isAdvertisingActive = false
             e.printStackTrace()
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun stopAdvertising() {
+        isAdvertisingActive = false
         try {
             bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
         } catch (e: Exception) {
@@ -352,8 +454,8 @@ class BleConnectionManager(
     @SuppressLint("MissingPermission")
     fun updateUsername(newUsername: String) {
         username = newUsername
-        broadcastIdentity()
-        if (connectedClients.size + connectedServers.size < MAX_CONNECTIONS) {
+        broadcastIdentity(force = true)
+        if (totalConnectionCount() < MAX_CONNECTIONS) {
             stopAdvertising()
             startAdvertising()
         }
@@ -384,7 +486,7 @@ class BleConnectionManager(
                 val peerNodeId = parts[0].trim()
                 val peerUsername = if (parts.size > 1) parts[1].trim() else ""
 
-                if (peerNodeId.isNotBlank()) {
+                if (peerNodeId.isNotBlank() && peerNodeId != nodeId) {
                     saveMacMapping(result.device.address, peerNodeId)
                     if (peerUsername.isNotBlank()) {
                         savePeerName(peerNodeId, peerUsername)
@@ -394,7 +496,7 @@ class BleConnectionManager(
                 val serviceData = result.scanRecord?.getServiceData(ParcelUuid(SERVICE_UUID))
                 if (serviceData != null && serviceData.isNotEmpty()) {
                     val peerNodeId = String(serviceData, Charsets.UTF_8).trim()
-                    if (peerNodeId.isNotBlank()) {
+                    if (peerNodeId.isNotBlank() && peerNodeId != nodeId) {
                         saveMacMapping(result.device.address, peerNodeId)
                     }
                 }
@@ -407,29 +509,31 @@ class BleConnectionManager(
         val address = device.address
         if (address.isNullOrBlank()) return
 
-        if (connectedClients.size + connectedServers.size >= MAX_CONNECTIONS) return
-
-        if (connectedServers.containsKey(address)) return
-        if (connectedClients.any { it.address == address }) return
-
         val peerNodeId = synchronized(macToNodeId) { macToNodeId[address] }
-        if (!peerNodeId.isNullOrBlank()) {
-            val isAlreadyConnected = connectedServers.keys.any { srvMac ->
-                synchronized(macToNodeId) { macToNodeId[srvMac] == peerNodeId }
-            } || connectedClients.any { clt ->
-                synchronized(macToNodeId) { macToNodeId[clt.address] == peerNodeId }
-            }
-            if (isAlreadyConnected) return
+        if (peerNodeId == nodeId) return
 
-            if (nodeId <= peerNodeId) {
-                return
-            }
+        val now = System.currentTimeMillis()
+        synchronized(connectionLock) {
+            if (connectedClients.size + connectedServers.size >= MAX_CONNECTIONS) return
+            if (connectedServers.containsKey(address)) return
+            if (connectedClients.containsKey(address)) return
+            if (pendingConnections.contains(address)) return
+            val cooldownUntil = connectionCooldowns[address] ?: 0L
+            if (now < cooldownUntil) return
         }
 
-        if (pendingConnections.contains(address)) return
+        if (!peerNodeId.isNullOrBlank()) {
+            if (isPeerDirectlyConnected(peerNodeId)) return
 
-        val cooldownUntil = connectionCooldowns[address] ?: 0L
-        if (System.currentTimeMillis() < cooldownUntil) return
+            if (nodeId <= peerNodeId) {
+                val firstSeen = synchronized(connectionLock) {
+                    firstSeenPeers.getOrPut(peerNodeId) { now }
+                }
+                if (now - firstSeen < TIE_BREAKER_FALLBACK_MS) {
+                    return
+                }
+            }
+        }
 
         connectToDevice(device)
     }
@@ -440,13 +544,52 @@ class BleConnectionManager(
 
             if (isScanningActive) {
                 stopBleScan()
-                scanHandler.postDelayed(this, SCAN_PAUSE_MS)
+                mainHandler.postDelayed(this, SCAN_PAUSE_MS)
             } else {
-                if (connectedClients.size + connectedServers.size < MAX_CONNECTIONS) {
+                if (totalConnectionCount() < MAX_CONNECTIONS) {
                     startBleScan()
                 }
-                scanHandler.postDelayed(this, SCAN_PERIOD_MS)
+                mainHandler.postDelayed(this, SCAN_PERIOD_MS)
             }
+        }
+    }
+
+    private val heartbeatRunnable = object : Runnable {
+        override fun run() {
+            if (!isServiceActive) return
+
+            val now = System.currentTimeMillis()
+            if (isMeshConnected()) {
+                broadcastIdentity(force = true)
+
+                val directNodes = getDirectlyConnectedNodeIds()
+                val departedPeers = mutableListOf<String>()
+                synchronized(activeMeshPeers) {
+                    val iterator = activeMeshPeers.entries.iterator()
+                    while (iterator.hasNext()) {
+                        val entry = iterator.next()
+                        if (!directNodes.contains(entry.key) && (now - entry.value > PEER_REACHABLE_TIMEOUT_MS)) {
+                            departedPeers.add(entry.key)
+                            iterator.remove()
+                        }
+                    }
+                }
+                if (departedPeers.isNotEmpty()) {
+                    notifyReachablePeers()
+                    departedPeers.forEach { departedId ->
+                        onPeerDeparted?.invoke(departedId)
+                    }
+                }
+            }
+
+            if (totalConnectionCount() < MAX_CONNECTIONS && bluetoothAdapter?.isEnabled == true) {
+                startAdvertising()
+                if (!isPeriodicScanActive) {
+                    startPeriodicScan()
+                }
+            }
+
+            mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
         }
     }
 
@@ -454,13 +597,13 @@ class BleConnectionManager(
         if (isPeriodicScanActive) return
         isPeriodicScanActive = true
         startBleScan()
-        scanHandler.removeCallbacks(scanCycleRunnable)
-        scanHandler.postDelayed(scanCycleRunnable, SCAN_PERIOD_MS)
+        mainHandler.removeCallbacks(scanCycleRunnable)
+        mainHandler.postDelayed(scanCycleRunnable, SCAN_PERIOD_MS)
     }
 
     fun stopPeriodicScan() {
         isPeriodicScanActive = false
-        scanHandler.removeCallbacks(scanCycleRunnable)
+        mainHandler.removeCallbacks(scanCycleRunnable)
         stopBleScan()
     }
 
@@ -468,7 +611,7 @@ class BleConnectionManager(
     private fun startBleScan() {
         if (isScanningActive) return
         if (bluetoothAdapter?.isEnabled != true) return
-        if (connectedClients.size + connectedServers.size >= MAX_CONNECTIONS) return
+        if (totalConnectionCount() >= MAX_CONNECTIONS) return
 
         try {
             val filter = ScanFilter.Builder()
@@ -502,8 +645,8 @@ class BleConnectionManager(
     fun startScanning() {
         startBleScan()
         if (isPeriodicScanActive) {
-            scanHandler.removeCallbacks(scanCycleRunnable)
-            scanHandler.postDelayed(scanCycleRunnable, SCAN_PERIOD_MS)
+            mainHandler.removeCallbacks(scanCycleRunnable)
+            mainHandler.postDelayed(scanCycleRunnable, SCAN_PERIOD_MS)
         }
     }
 
@@ -518,17 +661,24 @@ class BleConnectionManager(
     @SuppressLint("MissingPermission")
     fun startServer(bluetoothManager: BluetoothManager) {
         if (bluetoothAdapter?.isEnabled != true) return
+        isServiceActive = true
+
+        try {
+            bluetoothGattServer?.close()
+        } catch (_: Exception) {
+        }
+
         bluetoothGattServer = bluetoothManager.openGattServer(context, gattServerCallback)
 
         val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
         val characteristic = BluetoothGattCharacteristic(
             CHARACTERISTIC_UUID,
             BluetoothGattCharacteristic.PROPERTY_READ or
-                    BluetoothGattCharacteristic.PROPERTY_WRITE or
-                    BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or
-                    BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                BluetoothGattCharacteristic.PROPERTY_WRITE or
+                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or
+                BluetoothGattCharacteristic.PROPERTY_NOTIFY,
             BluetoothGattCharacteristic.PERMISSION_READ or
-                    BluetoothGattCharacteristic.PERMISSION_WRITE
+                BluetoothGattCharacteristic.PERMISSION_WRITE
         )
 
         val cccdDescriptor = BluetoothGattDescriptor(
@@ -539,6 +689,88 @@ class BleConnectionManager(
 
         service.addCharacteristic(characteristic)
         bluetoothGattServer?.addService(service)
+
+        mainHandler.removeCallbacks(heartbeatRunnable)
+        mainHandler.postDelayed(heartbeatRunnable, HEARTBEAT_INTERVAL_MS)
+    }
+
+    private fun handleDirectLinkDisconnected(address: String, deviceForReconnect: BluetoothDevice?, wasConnected: Boolean) {
+        val now = System.currentTimeMillis()
+        synchronized(connectionLock) {
+            connectionCooldowns[address] = now + COOLDOWN_MS
+            serverNotifyQueues.remove(address)
+            serverNotifyInFlight.remove(address)
+            clientWriteQueues.remove(address)
+            clientWriteInFlight.remove(address)
+        }
+
+        val peerNodeId = synchronized(macToNodeId) { macToNodeId[address] }
+        val stillDirectlyConnected = !peerNodeId.isNullOrBlank() && isPeerDirectlyConnected(peerNodeId)
+
+        if (!peerNodeId.isNullOrBlank() && !stillDirectlyConnected) {
+            synchronized(connectionLock) {
+                firstSeenPeers.remove(peerNodeId)
+            }
+            if (!isMeshConnected()) {
+                synchronized(activeMeshPeers) { activeMeshPeers.clear() }
+                notifyConnectionState(address)
+                mainHandler.post {
+                    onPeerDeparted?.invoke(peerNodeId)
+                }
+            } else {
+                // Keep peer reachable for a short grace window while probing alternative multi-hop routes
+                synchronized(activeMeshPeers) {
+                    val existing = activeMeshPeers[peerNodeId]
+                    val graceBase = now - (PEER_REACHABLE_TIMEOUT_MS - DIRECT_DROP_GRACE_MS)
+                    activeMeshPeers[peerNodeId] = if (existing != null) minOf(existing, graceBase) else graceBase
+                }
+                notifyConnectionState(address)
+                sendMeshProbe(force = true)
+                mainHandler.postDelayed({
+                    if (!isServiceActive) return@postDelayed
+                    val checkNow = System.currentTimeMillis()
+                    val expired = synchronized(activeMeshPeers) {
+                        val lastSeen = activeMeshPeers[peerNodeId]
+                        if (lastSeen != null && !isPeerDirectlyConnected(peerNodeId) && (checkNow - lastSeen >= PEER_REACHABLE_TIMEOUT_MS)) {
+                            activeMeshPeers.remove(peerNodeId)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (expired) {
+                        notifyReachablePeers()
+                        onPeerDeparted?.invoke(peerNodeId)
+                    }
+                }, DIRECT_DROP_GRACE_MS + 250L)
+            }
+        } else {
+            notifyConnectionState(address)
+        }
+
+        if (wasConnected && deviceForReconnect != null && totalConnectionCount() < MAX_CONNECTIONS) {
+            val shouldSchedule = synchronized(connectionLock) {
+                attemptingReconnect.add(address)
+            }
+            if (shouldSchedule) {
+                mainHandler.postDelayed({
+                    val stillNeedsReconnect = synchronized(connectionLock) {
+                        attemptingReconnect.remove(address) &&
+                            (connectedClients.size + connectedServers.size < MAX_CONNECTIONS) &&
+                            !connectedServers.containsKey(address) &&
+                            !connectedClients.containsKey(address)
+                    }
+                    if (stillNeedsReconnect && isServiceActive) {
+                        connectToDevice(deviceForReconnect)
+                    }
+                }, RECONNECT_DELAY_MS)
+            }
+        }
+
+        if (totalConnectionCount() < MAX_CONNECTIONS) {
+            startScanning()
+            startAdvertising()
+        }
     }
 
     private val gattServerCallback = object : BluetoothGattServerCallback() {
@@ -551,24 +783,18 @@ class BleConnectionManager(
 
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            val address = device.address ?: return
             if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                val wasFull = connectedClients.size + connectedServers.size >= MAX_CONNECTIONS
-                connectedClients.remove(device)
-                connectionCooldowns[device.address] = System.currentTimeMillis() + COOLDOWN_MS
-                notifyConnectionState(device.address)
-
-                val peerNodeId = synchronized(macToNodeId) { macToNodeId[device.address] }
-                if (!peerNodeId.isNullOrBlank()) {
-                    synchronized(activeMeshPeers) { activeMeshPeers.remove(peerNodeId) }
-                    transmitToMesh("$PEER_LEFT_PREFIX$peerNodeId", "BROADCAST")
-                    Handler(Looper.getMainLooper()).post {
-                        onPeerDeparted?.invoke(peerNodeId)
-                    }
+                val removed = synchronized(connectionLock) {
+                    connectedClients.remove(address) != null
                 }
-
-                if (wasFull && connectedClients.size + connectedServers.size < MAX_CONNECTIONS) {
-                    startScanning()
-                    startAdvertising()
+                if (removed) {
+                    handleDirectLinkDisconnected(address, null, wasConnected = true)
+                } else {
+                    synchronized(connectionLock) {
+                        serverNotifyQueues.remove(address)
+                        serverNotifyInFlight.remove(address)
+                    }
                 }
             }
         }
@@ -596,6 +822,11 @@ class BleConnectionManager(
             }
         }
 
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            val address = device.address ?: return
+            drainNextServerNotify(address, device)
+        }
+
         @SuppressLint("MissingPermission")
         override fun onDescriptorWriteRequest(
             device: BluetoothDevice,
@@ -615,41 +846,54 @@ class BleConnectionManager(
                     }
                 }
 
-                if (!connectedClients.contains(device)) {
-                    if (connectedClients.size + connectedServers.size >= MAX_CONNECTIONS) return
-                    connectedClients.add(device)
-                    connectionCooldowns.remove(device.address)
-                    val nid = synchronized(macToNodeId) { macToNodeId[device.address] }
-                    if (!nid.isNullOrBlank()) {
-                        synchronized(activeMeshPeers) { activeMeshPeers.add(nid) }
-                    }
+                val address = device.address ?: return
+                var added = false
+                var duplicateGattToClose: BluetoothGatt? = null
+                val peerNodeId = synchronized(macToNodeId) { macToNodeId[address] }
 
-                    pendingConnections.remove(device.address)
+                synchronized(connectionLock) {
+                    if (!connectedClients.containsKey(address)) {
+                        if (connectedClients.size + connectedServers.size >= MAX_CONNECTIONS) return
+                        connectedClients[address] = device
+                        connectionCooldowns.remove(address)
+                        pendingConnections.remove(address)
+                        added = true
 
-                    val peerNodeId = synchronized(macToNodeId) { macToNodeId[device.address] }
-                    if (!peerNodeId.isNullOrBlank()) {
-                        val duplicateServerEntry = connectedServers.entries.find { entry ->
-                            entry.key == device.address || synchronized(macToNodeId) { macToNodeId[entry.key] == peerNodeId }
-                        }
-                        if (duplicateServerEntry != null) {
-                            if (nodeId <= peerNodeId) {
-                                try {
-                                    duplicateServerEntry.value.disconnect()
-                                    duplicateServerEntry.value.close()
-                                } catch (e: Exception) {
-                                    e.printStackTrace()
-                                }
-                                connectedServers.remove(duplicateServerEntry.key)
+                        if (!peerNodeId.isNullOrBlank()) {
+                            firstSeenPeers.remove(peerNodeId)
+                            val duplicateEntry = connectedServers.entries.find { entry ->
+                                entry.key == address || synchronized(macToNodeId) { macToNodeId[entry.key] == peerNodeId }
+                            }
+                            if (duplicateEntry != null && nodeId <= peerNodeId) {
+                                duplicateGattToClose = connectedServers.remove(duplicateEntry.key)
+                                clientWriteQueues.remove(duplicateEntry.key)
+                                clientWriteInFlight.remove(duplicateEntry.key)
                             }
                         }
                     }
+                }
 
-                    Handler(Looper.getMainLooper()).post {
-                        notifyConnectionState(device.address)
-                        broadcastIdentity()
+                if (duplicateGattToClose != null) {
+                    try {
+                        duplicateGattToClose?.disconnect()
+                        duplicateGattToClose?.close()
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
+                }
+
+                if (added) {
+                    if (!peerNodeId.isNullOrBlank()) {
+                        markPeerReachable(peerNodeId)
                     }
 
-                    if (connectedClients.size + connectedServers.size >= MAX_CONNECTIONS) {
+                    mainHandler.post {
+                        notifyConnectionState(address)
+                        broadcastIdentity(force = true)
+                        sendMeshProbe()
+                    }
+
+                    if (totalConnectionCount() >= MAX_CONNECTIONS) {
                         stopBleScan()
                         stopAdvertising()
                     }
@@ -665,131 +909,182 @@ class BleConnectionManager(
         val address = device.address
         if (address.isNullOrBlank()) return
 
-        if (connectedServers.containsKey(address)) {
-            notifyConnectionState(address)
-            return
-        }
-        if (connectedClients.any { it.address == address }) {
-            notifyConnectionState(address)
-            return
-        }
-
         val peerNodeId = synchronized(macToNodeId) { macToNodeId[address] }
-        if (!peerNodeId.isNullOrBlank()) {
-            val isAlreadyConnected = connectedServers.keys.any { srvMac ->
-                synchronized(macToNodeId) { macToNodeId[srvMac] == peerNodeId }
-            } || connectedClients.any { clt ->
-                synchronized(macToNodeId) { macToNodeId[clt.address] == peerNodeId }
-            }
-            if (isAlreadyConnected) {
+        if (peerNodeId == nodeId) return
+
+        synchronized(connectionLock) {
+            if (connectedServers.containsKey(address) || connectedClients.containsKey(address)) {
                 notifyConnectionState(address)
                 return
             }
+
+            if (!peerNodeId.isNullOrBlank() && isPeerDirectlyConnected(peerNodeId)) {
+                notifyConnectionState(address)
+                return
+            }
+
+            if (pendingConnections.contains(address)) return
+            if (connectedServers.size + connectedClients.size >= MAX_CONNECTIONS) return
+
+            pendingConnections.add(address)
         }
 
-        if (pendingConnections.contains(address)) {
-            return
-        }
-        if (connectedServers.size + connectedClients.size >= MAX_CONNECTIONS) {
-            return
-        }
-
-        pendingConnections.add(address)
-
-        Handler(Looper.getMainLooper()).postDelayed({
-            if (pendingConnections.remove(address)) {
-                connectionCooldowns[address] = System.currentTimeMillis() + COOLDOWN_MS
+        mainHandler.postDelayed({
+            var staleGatt: BluetoothGatt? = null
+            val timedOut = synchronized(connectionLock) {
+                if (pendingConnections.remove(address)) {
+                    mtuPendingAddresses.remove(address)
+                    staleGatt = pendingGattMap.remove(address)
+                    connectionCooldowns[address] = System.currentTimeMillis() + COOLDOWN_MS
+                    true
+                } else {
+                    false
+                }
+            }
+            if (timedOut && staleGatt != null) {
+                try {
+                    staleGatt?.disconnect()
+                    staleGatt?.close()
+                } catch (_: Exception) {
+                }
             }
         }, 12000L)
 
         try {
-            device.connectGatt(context, false, gattClientCallback, BluetoothDevice.TRANSPORT_LE)
+            val gatt = device.connectGatt(context, false, gattClientCallback, BluetoothDevice.TRANSPORT_LE)
+            if (gatt != null) {
+                synchronized(connectionLock) {
+                    pendingGattMap[address] = gatt
+                }
+            } else {
+                synchronized(connectionLock) {
+                    pendingConnections.remove(address)
+                    connectionCooldowns[address] = System.currentTimeMillis() + COOLDOWN_MS
+                }
+            }
         } catch (e: Exception) {
             e.printStackTrace()
+            synchronized(connectionLock) {
+                pendingConnections.remove(address)
+                pendingGattMap.remove(address)
+                connectionCooldowns[address] = System.currentTimeMillis() + COOLDOWN_MS
+            }
+        }
+    }
+
+    private fun closePendingClientGatt(gatt: BluetoothGatt, address: String) {
+        synchronized(connectionLock) {
             pendingConnections.remove(address)
+            pendingGattMap.remove(address)
+            mtuPendingAddresses.remove(address)
             connectionCooldowns[address] = System.currentTimeMillis() + COOLDOWN_MS
+        }
+        try {
+            gatt.disconnect()
+            gatt.close()
+        } catch (_: Exception) {
         }
     }
 
     private val gattClientCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            val address = gatt.device.address
+            val address = gatt.device.address ?: return
             if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
-                attemptingReconnect.remove(address)
-                connectionCooldowns.remove(address)
-                val mtuRequested = gatt.requestMtu(512)
-                if (!mtuRequested) {
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        gatt.discoverServices()
-                    }, 600)
+                synchronized(connectionLock) {
+                    attemptingReconnect.remove(address)
+                    connectionCooldowns.remove(address)
+                    mtuPendingAddresses.add(address)
                 }
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                pendingConnections.remove(address)
-                val wasConnected = connectedServers.containsKey(address)
-                val wasFull = connectedClients.size + connectedServers.size >= MAX_CONNECTIONS
+                mainHandler.postDelayed({
+                    val stillPending = synchronized(connectionLock) {
+                        pendingConnections.contains(address) && mtuPendingAddresses.contains(address)
+                    }
+                    if (!stillPending) return@postDelayed
 
-                connectedServers.remove(address)
+                    val mtuRequested = try {
+                        gatt.requestMtu(512)
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!mtuRequested) {
+                        synchronized(connectionLock) { mtuPendingAddresses.remove(address) }
+                        try {
+                            gatt.discoverServices()
+                        } catch (_: Exception) {
+                            closePendingClientGatt(gatt, address)
+                        }
+                    } else {
+                        mainHandler.postDelayed({
+                            val mtuHung = synchronized(connectionLock) {
+                                mtuPendingAddresses.remove(address) && pendingConnections.contains(address)
+                            }
+                            if (mtuHung) {
+                                try {
+                                    gatt.discoverServices()
+                                } catch (_: Exception) {
+                                    closePendingClientGatt(gatt, address)
+                                }
+                            }
+                        }, 2500L)
+                    }
+                }, 250L)
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                val wasConnected: Boolean
+                synchronized(connectionLock) {
+                    pendingConnections.remove(address)
+                    pendingGattMap.remove(address)
+                    mtuPendingAddresses.remove(address)
+                    wasConnected = connectedServers.remove(address) != null
+                }
                 try {
                     gatt.close()
                 } catch (e: Exception) {
                     e.printStackTrace()
                 }
-
-                connectionCooldowns[address] = System.currentTimeMillis() + COOLDOWN_MS
-                notifyConnectionState(address)
-
-                val peerNodeId = synchronized(macToNodeId) { macToNodeId[address] }
-                if (!peerNodeId.isNullOrBlank()) {
-                    synchronized(activeMeshPeers) { activeMeshPeers.remove(peerNodeId) }
-                    transmitToMesh("$PEER_LEFT_PREFIX$peerNodeId", "BROADCAST")
-                    Handler(Looper.getMainLooper()).post {
-                        onPeerDeparted?.invoke(peerNodeId)
-                    }
-                }
-
-                if (wasConnected && !attemptingReconnect.contains(address) && (connectedClients.size + connectedServers.size < MAX_CONNECTIONS)) {
-                    attemptingReconnect.add(address)
-                    reconnectHandler.postDelayed({
-                        attemptingReconnect.remove(address)
-                        if (connectedClients.size + connectedServers.size < MAX_CONNECTIONS) {
-                            connectToDevice(gatt.device)
-                        }
-                    }, RECONNECT_DELAY_MS)
-                }
-
-                if (wasFull && connectedClients.size + connectedServers.size < MAX_CONNECTIONS) {
-                    startScanning()
-                    startAdvertising()
-                }
+                handleDirectLinkDisconnected(address, gatt.device, wasConnected)
             }
         }
 
         @SuppressLint("MissingPermission")
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             super.onMtuChanged(gatt, mtu, status)
-            Handler(Looper.getMainLooper()).postDelayed({
-                gatt.discoverServices()
-            }, 600)
+            val address = gatt.device.address ?: return
+            val shouldDiscover = synchronized(connectionLock) {
+                mtuPendingAddresses.remove(address)
+            }
+            if (shouldDiscover) {
+                mainHandler.postDelayed({
+                    try {
+                        gatt.discoverServices()
+                    } catch (_: Exception) {
+                        closePendingClientGatt(gatt, address)
+                    }
+                }, 200L)
+            }
         }
 
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            val address = gatt.device.address ?: return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 val characteristic = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID)
-                if (characteristic != null) {
+                val descriptor = characteristic?.getDescriptor(CCCD_UUID)
+                if (characteristic != null && descriptor != null) {
                     gatt.setCharacteristicNotification(characteristic, true)
-                    val descriptor = characteristic.getDescriptor(CCCD_UUID)
-                    if (descriptor != null) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                        } else {
-                            descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                            gatt.writeDescriptor(descriptor)
-                        }
+                    val writeStarted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
+                    } else {
+                        descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        gatt.writeDescriptor(descriptor)
                     }
+                    if (!writeStarted) {
+                        closePendingClientGatt(gatt, address)
+                    }
+                    return
                 }
             }
+            closePendingClientGatt(gatt, address)
         }
 
         @SuppressLint("MissingPermission")
@@ -799,42 +1094,74 @@ class BleConnectionManager(
             status: Int
         ) {
             super.onDescriptorWrite(gatt, descriptor, status)
-            val address = gatt.device.address
-            if (status == BluetoothGatt.GATT_SUCCESS && descriptor.uuid == CCCD_UUID) {
+            val address = gatt.device.address ?: return
+            if (descriptor.uuid != CCCD_UUID) return
+
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                closePendingClientGatt(gatt, address)
+                return
+            }
+
+            val peerNodeId = synchronized(macToNodeId) { macToNodeId[address] }
+            var closeAsDuplicate = false
+            var added = false
+
+            synchronized(connectionLock) {
                 pendingConnections.remove(address)
+                pendingGattMap.remove(address)
+                mtuPendingAddresses.remove(address)
                 connectionCooldowns.remove(address)
 
-                val peerNodeId = synchronized(macToNodeId) { macToNodeId[address] }
-                val alreadyConnectedInClients = connectedClients.any { clt ->
-                    clt.address == address || (!peerNodeId.isNullOrBlank() && synchronized(macToNodeId) { macToNodeId[clt.address] == peerNodeId })
+                val alreadyConnectedInClients = connectedClients.entries.any { (cltAddr, _) ->
+                    cltAddr == address || (!peerNodeId.isNullOrBlank() && synchronized(macToNodeId) { macToNodeId[cltAddr] == peerNodeId })
                 }
                 if (alreadyConnectedInClients && !peerNodeId.isNullOrBlank() && nodeId <= peerNodeId) {
-                    try {
-                        gatt.disconnect()
-                        gatt.close()
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
-                    return
-                }
-
-                if (!connectedServers.containsKey(address)) {
+                    closeAsDuplicate = true
+                } else if (!connectedServers.containsKey(address)) {
                     connectedServers[address] = gatt
-                    val nid = synchronized(macToNodeId) { macToNodeId[address] }
-                    if (!nid.isNullOrBlank()) {
-                        synchronized(activeMeshPeers) { activeMeshPeers.add(nid) }
-                    }
-
-                    Handler(Looper.getMainLooper()).post {
-                        notifyConnectionState(address)
-                        broadcastIdentity()
-                    }
-
-                    if (connectedServers.size + connectedClients.size >= MAX_CONNECTIONS) {
-                        stopBleScan()
-                        stopAdvertising()
+                    added = true
+                    if (!peerNodeId.isNullOrBlank()) {
+                        firstSeenPeers.remove(peerNodeId)
                     }
                 }
+            }
+
+            if (closeAsDuplicate) {
+                try {
+                    gatt.disconnect()
+                    gatt.close()
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+                return
+            }
+
+            if (added) {
+                if (!peerNodeId.isNullOrBlank()) {
+                    markPeerReachable(peerNodeId)
+                }
+
+                mainHandler.post {
+                    notifyConnectionState(address)
+                    broadcastIdentity(force = true)
+                    sendMeshProbe()
+                }
+
+                if (totalConnectionCount() >= MAX_CONNECTIONS) {
+                    stopBleScan()
+                    stopAdvertising()
+                }
+            }
+        }
+
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            val address = gatt.device.address ?: return
+            if (characteristic.uuid == CHARACTERISTIC_UUID) {
+                drainNextClientWrite(address, gatt)
             }
         }
 
@@ -865,13 +1192,23 @@ class BleConnectionManager(
     }
 
     // MULTI-HOP ROUTING AND CONTROLLED FLOODING SECTION
-    fun sendMessage(message: String, targetId: String = "BROADCAST", messageId: String = UUID.randomUUID().toString()) {
+    fun sendMessage(
+        message: String,
+        targetId: String = "BROADCAST",
+        messageId: String = UUID.randomUUID().toString(),
+        timestamp: Long = System.currentTimeMillis()
+    ) {
         val finalTargetId = resolveToNodeId(targetId)
-        transmitToMesh(message, finalTargetId, messageId)
+        transmitToMesh(message, finalTargetId, messageId, timestamp)
     }
 
     @SuppressLint("MissingPermission")
-    private fun transmitToMesh(payload: String, targetId: String, messageId: String = UUID.randomUUID().toString()) {
+    private fun transmitToMesh(
+        payload: String,
+        targetId: String,
+        messageId: String = UUID.randomUUID().toString(),
+        timestamp: Long = System.currentTimeMillis()
+    ) {
         val finalTargetId = resolveToNodeId(targetId)
         val safePayload = if (payload.length > MAX_PAYLOAD_LENGTH) payload.take(MAX_PAYLOAD_LENGTH) else payload
         val packet = MeshPacket(
@@ -880,64 +1217,199 @@ class BleConnectionManager(
             targetId = finalTargetId,
             ttl = DEFAULT_TTL,
             payload = safePayload,
-            timestamp = System.currentTimeMillis()
+            timestamp = timestamp
         )
 
         messageAssembler.markAsProcessed(packet.messageId)
         broadcastBytes(packet.toByteArray())
     }
 
+    private fun enqueueClientWrite(address: String, gatt: BluetoothGatt, payloadBytes: ByteArray) {
+        var shouldStartNow = false
+        synchronized(connectionLock) {
+            if (!connectedServers.containsKey(address)) return
+            val queue = clientWriteQueues.getOrPut(address) { ArrayDeque() }
+            if (queue.size >= MAX_QUEUE_SIZE) {
+                queue.removeFirst()
+            }
+            queue.addLast(payloadBytes)
+            if (!clientWriteInFlight.contains(address)) {
+                clientWriteInFlight.add(address)
+                shouldStartNow = true
+            }
+        }
+        if (shouldStartNow) {
+            drainNextClientWrite(address, gatt, initialDispatch = true)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun drainNextClientWrite(address: String, gatt: BluetoothGatt, initialDispatch: Boolean = false) {
+        val nextPayload: ByteArray? = synchronized(connectionLock) {
+            if (!connectedServers.containsKey(address)) {
+                clientWriteQueues.remove(address)
+                clientWriteInFlight.remove(address)
+                return
+            }
+            val queue = clientWriteQueues[address]
+            if (queue == null || queue.isEmpty()) {
+                clientWriteInFlight.remove(address)
+                null
+            } else {
+                queue.removeFirst()
+            }
+        }
+
+        if (nextPayload == null) return
+
+        val characteristic = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID)
+        if (characteristic == null) {
+            synchronized(connectionLock) { clientWriteInFlight.remove(address) }
+            return
+        }
+
+        characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        val dispatched = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeCharacteristic(characteristic, nextPayload, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) == BluetoothStatusCodes.SUCCESS
+            } else {
+                characteristic.value = nextPayload
+                gatt.writeCharacteristic(characteristic)
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            false
+        }
+
+        if (dispatched) {
+            // Fallback guard in case onCharacteristicWrite does not fire
+            mainHandler.postDelayed({
+                val stillWaiting = synchronized(connectionLock) {
+                    clientWriteInFlight.contains(address) && connectedServers.containsKey(address)
+                }
+                if (stillWaiting) {
+                    drainNextClientWrite(address, gatt)
+                }
+            }, WRITE_INFLIGHT_TIMEOUT_MS)
+        } else {
+            if (initialDispatch) {
+                mainHandler.postDelayed({
+                    drainNextClientWrite(address, gatt)
+                }, 40L)
+            } else {
+                drainNextClientWrite(address, gatt)
+            }
+        }
+    }
+
+    private fun enqueueServerNotify(address: String, device: BluetoothDevice, payloadBytes: ByteArray) {
+        var shouldStartNow = false
+        synchronized(connectionLock) {
+            if (!connectedClients.containsKey(address)) return
+            val queue = serverNotifyQueues.getOrPut(address) { ArrayDeque() }
+            if (queue.size >= MAX_QUEUE_SIZE) {
+                queue.removeFirst()
+            }
+            queue.addLast(payloadBytes)
+            if (!serverNotifyInFlight.contains(address)) {
+                serverNotifyInFlight.add(address)
+                shouldStartNow = true
+            }
+        }
+        if (shouldStartNow) {
+            drainNextServerNotify(address, device, initialDispatch = true)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun drainNextServerNotify(address: String, device: BluetoothDevice, initialDispatch: Boolean = false) {
+        val nextPayload: ByteArray? = synchronized(connectionLock) {
+            if (!connectedClients.containsKey(address)) {
+                serverNotifyQueues.remove(address)
+                serverNotifyInFlight.remove(address)
+                return
+            }
+            val queue = serverNotifyQueues[address]
+            if (queue == null || queue.isEmpty()) {
+                serverNotifyInFlight.remove(address)
+                null
+            } else {
+                queue.removeFirst()
+            }
+        }
+
+        if (nextPayload == null) return
+
+        val serverCharacteristic = bluetoothGattServer?.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID)
+        if (serverCharacteristic == null) {
+            synchronized(connectionLock) { serverNotifyInFlight.remove(address) }
+            return
+        }
+
+        val dispatched = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                bluetoothGattServer?.notifyCharacteristicChanged(device, serverCharacteristic, false, nextPayload) == BluetoothStatusCodes.SUCCESS
+            } else {
+                serverCharacteristic.value = nextPayload
+                bluetoothGattServer?.notifyCharacteristicChanged(device, serverCharacteristic, false) == true
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            false
+        }
+
+        if (dispatched) {
+            mainHandler.postDelayed({
+                val stillWaiting = synchronized(connectionLock) {
+                    serverNotifyInFlight.contains(address) && connectedClients.containsKey(address)
+                }
+                if (stillWaiting) {
+                    drainNextServerNotify(address, device)
+                }
+            }, WRITE_INFLIGHT_TIMEOUT_MS)
+        } else {
+            if (initialDispatch) {
+                mainHandler.postDelayed({
+                    drainNextServerNotify(address, device)
+                }, 40L)
+            } else {
+                drainNextServerNotify(address, device)
+            }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun broadcastBytes(payloadBytes: ByteArray, excludeDevice: BluetoothDevice? = null) {
         val dispatchedTargets = mutableSetOf<String>()
         if (excludeDevice != null) {
-            val excludeKey = synchronized(macToNodeId) { macToNodeId[excludeDevice.address] ?: excludeDevice.address }
+            val excludeAddr = excludeDevice.address
+            val excludeKey = synchronized(macToNodeId) { macToNodeId[excludeAddr] ?: excludeAddr }
             dispatchedTargets.add(excludeKey)
-            dispatchedTargets.add(excludeDevice.address)
+            dispatchedTargets.add(excludeAddr)
         }
 
-        connectedServers.values.forEach { gatt ->
-            val addr = gatt.device.address
+        val serverEntries: List<Pair<String, BluetoothGatt>>
+        val clientEntries: List<Pair<String, BluetoothDevice>>
+        synchronized(connectionLock) {
+            serverEntries = connectedServers.entries.map { it.key to it.value }
+            clientEntries = connectedClients.entries.map { it.key to it.value }
+        }
+
+        serverEntries.forEach { (addr, gatt) ->
             val targetKey = synchronized(macToNodeId) { macToNodeId[addr] ?: addr }
             if (!dispatchedTargets.contains(targetKey) && !dispatchedTargets.contains(addr)) {
                 dispatchedTargets.add(targetKey)
                 dispatchedTargets.add(addr)
-                val characteristic = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID)
-                if (characteristic != null) {
-                    characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            gatt.writeCharacteristic(characteristic, payloadBytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
-                        } else {
-                            characteristic.value = payloadBytes
-                            gatt.writeCharacteristic(characteristic)
-                        }
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
-                }
+                enqueueClientWrite(addr, gatt, payloadBytes)
             }
         }
 
-        val serverCharacteristic = bluetoothGattServer?.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID)
-        if (serverCharacteristic != null) {
-            connectedClients.forEach { client ->
-                val addr = client.address
-                val targetKey = synchronized(macToNodeId) { macToNodeId[addr] ?: addr }
-                if (!dispatchedTargets.contains(targetKey) && !dispatchedTargets.contains(addr)) {
-                    dispatchedTargets.add(targetKey)
-                    dispatchedTargets.add(addr)
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false, payloadBytes)
-                        } else {
-                            serverCharacteristic.value = payloadBytes
-                            bluetoothGattServer?.notifyCharacteristicChanged(client, serverCharacteristic, false)
-                        }
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
-                }
+        clientEntries.forEach { (addr, client) ->
+            val targetKey = synchronized(macToNodeId) { macToNodeId[addr] ?: addr }
+            if (!dispatchedTargets.contains(targetKey) && !dispatchedTargets.contains(addr)) {
+                dispatchedTargets.add(targetKey)
+                dispatchedTargets.add(addr)
+                enqueueServerNotify(addr, client, payloadBytes)
             }
         }
     }
@@ -956,21 +1428,39 @@ class BleConnectionManager(
 
         if (packet.originId == nodeId) return
 
-        if (packet.originId.isNotBlank() && senderDevice.address.isNotBlank()) {
-            saveMacMapping(senderDevice.address, packet.originId)
+        val isDirectHop = (packet.ttl == packet.initialTtl)
+        val senderAddress = senderDevice.address ?: ""
+        if (isDirectHop && packet.originId.isNotBlank() && senderAddress.isNotBlank()) {
+            saveMacMapping(senderAddress, packet.originId)
+        }
+
+        // Refresh reachability of both the packet originator and the immediate neighbor that sent it
+        if (packet.originId.isNotBlank()) {
+            markPeerReachable(packet.originId)
+        }
+        val directNeighborId = synchronized(macToNodeId) { macToNodeId[senderAddress] }
+        if (!directNeighborId.isNullOrBlank()) {
+            markPeerReachable(directNeighborId)
         }
 
         if (packet.payload.startsWith(USER_SYNC_PREFIX)) {
-            processIncomingIdentity(packet.originId, packet.payload, senderDevice.address)
+            processIncomingIdentity(packet.originId, packet.payload, if (isDirectHop) senderAddress else "")
             decrementAndForwardIfAlive(packet, senderDevice)
+            return
+        }
+
+        if (packet.payload.startsWith(MESH_PROBE_PREFIX)) {
+            decrementAndForwardIfAlive(packet, senderDevice)
+            broadcastIdentity()
             return
         }
 
         if (packet.payload.startsWith(PEER_LEFT_PREFIX)) {
             val departedNodeId = packet.payload.removePrefix(PEER_LEFT_PREFIX).trim()
-            if (departedNodeId.isNotBlank()) {
+            if (departedNodeId.isNotBlank() && !isPeerDirectlyConnected(departedNodeId)) {
                 synchronized(activeMeshPeers) { activeMeshPeers.remove(departedNodeId) }
-                Handler(Looper.getMainLooper()).post {
+                notifyReachablePeers()
+                mainHandler.post {
                     onPeerDeparted?.invoke(departedNodeId)
                 }
             }
@@ -1036,16 +1526,18 @@ class BleConnectionManager(
             return
         }
 
-        val latency = calculateNormalizedLatency(packet.originId, packet.timestamp)
+        val receivedAt = System.currentTimeMillis()
+        val latency = calculateNormalizedLatency(packet.originId, packet.timestamp, receivedAt)
+        val normalizedSentAt = (receivedAt - latency).coerceAtLeast(0L)
 
         if (packet.targetId == "BROADCAST") {
-            onMessageReceived?.invoke(packet.payload, packet.originId, latency, packet.messageId)
+            onMessageReceived?.invoke(packet.payload, packet.originId, latency, packet.messageId, normalizedSentAt, receivedAt, packet.initialTtl, packet.ttl)
             decrementAndForwardIfAlive(packet, senderDevice)
             return
         }
 
         if (isForMe) {
-            onMessageReceived?.invoke(packet.payload, packet.originId, latency, packet.messageId)
+            onMessageReceived?.invoke(packet.payload, packet.originId, latency, packet.messageId, normalizedSentAt, receivedAt, packet.initialTtl, packet.ttl)
         } else {
             decrementAndForwardIfAlive(packet, senderDevice)
         }
@@ -1054,6 +1546,7 @@ class BleConnectionManager(
     // CLEANUP AND SHUTDOWN SECTION
     @SuppressLint("MissingPermission")
     fun stopAll() {
+        isServiceActive = false
         stopPeriodicScan()
         stopAdvertising()
         try {
@@ -1062,25 +1555,47 @@ class BleConnectionManager(
             e.printStackTrace()
         }
         bluetoothGattServer = null
-        reconnectHandler.removeCallbacksAndMessages(null)
-        scanHandler.removeCallbacksAndMessages(null)
-        attemptingReconnect.clear()
-        pendingConnections.clear()
-        connectionCooldowns.clear()
-        connectedServers.values.forEach {
+        mainHandler.removeCallbacksAndMessages(null)
+
+        val serversToClose: List<BluetoothGatt>
+        val pendingGattsToClose: List<BluetoothGatt>
+        synchronized(connectionLock) {
+            attemptingReconnect.clear()
+            pendingConnections.clear()
+            connectionCooldowns.clear()
+            firstSeenPeers.clear()
+            mtuPendingAddresses.clear()
+            clientWriteQueues.clear()
+            clientWriteInFlight.clear()
+            serverNotifyQueues.clear()
+            serverNotifyInFlight.clear()
+            serversToClose = connectedServers.values.toList()
+            pendingGattsToClose = pendingGattMap.values.toList()
+            connectedServers.clear()
+            connectedClients.clear()
+            pendingGattMap.clear()
+        }
+
+        serversToClose.forEach {
             try {
                 it.close()
             } catch (e: Exception) {
                 e.printStackTrace()
             }
         }
-        connectedServers.clear()
-        connectedClients.clear()
+        pendingGattsToClose.forEach {
+            try {
+                it.close()
+            } catch (_: Exception) {
+            }
+        }
+
         synchronized(activeMeshPeers) {
             activeMeshPeers.clear()
         }
         synchronized(peerClockOffsets) {
             peerClockOffsets.clear()
         }
+        notifyConnectionState()
     }
 }

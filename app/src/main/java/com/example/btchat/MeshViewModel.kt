@@ -28,6 +28,7 @@ data class MeshUiState(
     val discoveredDevices: List<BluetoothDevice> = emptyList(),
     val currentTargetId: String = "BROADCAST",
     val activePeers: Map<String, String> = emptyMap(),
+    val reachablePeers: Set<String> = emptySet(),
     val macToNodeId: Map<String, String> = emptyMap(),
     val contacts: List<ContactEntity> = emptyList()
 )
@@ -99,6 +100,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
                     myUsername = service.getMyUsername(),
                     myNodeId = service.getMyNodeId(),
                     activePeers = currentPeers,
+                    reachablePeers = service.getReachablePeers(),
                     macToNodeId = currentMacMap
                 )
             }
@@ -139,7 +141,9 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
                     currentPeers[peerId] = peerName
 
                     val currentMacMap = _uiState.value.macToNodeId.toMutableMap()
-                    currentMacMap[macAddress] = peerId
+                    if (macAddress.isNotBlank()) {
+                        currentMacMap[macAddress] = peerId
+                    }
 
                     _uiState.update {
                         it.copy(
@@ -149,15 +153,16 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
 
-                    if (_uiState.value.currentTargetId == macAddress) {
+                    if (macAddress.isNotBlank() && _uiState.value.currentTargetId == macAddress) {
                         _uiState.update { it.copy(currentTargetId = peerId) }
                         observeMessages(peerId)
                     }
                 },
-                onPeerDeparted = { departedId ->
-                    val currentPeers = _uiState.value.activePeers.toMutableMap()
-                    currentPeers.remove(departedId)
-                    _uiState.update { it.copy(activePeers = currentPeers) }
+                onPeerDeparted = { _ ->
+                    // Reachability updates arrive via onReachablePeersChanged; keep known peer names in activePeers
+                },
+                onReachablePeersChanged = { reachable ->
+                    _uiState.update { it.copy(reachablePeers = reachable) }
                 }
             )
         } else {
@@ -170,6 +175,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
                     isServiceBound = false,
                     isConnected = false,
                     isScanning = false,
+                    reachablePeers = emptySet(),
                     discoveredDevices = emptyList()
                 )
             }

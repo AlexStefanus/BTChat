@@ -8,6 +8,7 @@ data class MeshPacket(
     val originId: String,
     val targetId: String,
     var ttl: Int,
+    val initialTtl: Int = ttl,
     val payload: String,
     val timestamp: Long = System.currentTimeMillis()
 ) {
@@ -17,6 +18,7 @@ data class MeshPacket(
         jsonObject.put("originId", originId)
         jsonObject.put("targetId", targetId)
         jsonObject.put("ttl", ttl)
+        jsonObject.put("initialTtl", initialTtl)
         jsonObject.put("payload", payload)
         jsonObject.put("timestamp", timestamp)
 
@@ -28,12 +30,14 @@ data class MeshPacket(
             return try {
                 val jsonString = String(data, Charsets.UTF_8)
                 val jsonObject = JSONObject(jsonString)
+                val ttlValue = jsonObject.getInt("ttl")
 
                 MeshPacket(
                     messageId = jsonObject.getString("messageId"),
                     originId = jsonObject.getString("originId"),
                     targetId = jsonObject.getString("targetId"),
-                    ttl = jsonObject.getInt("ttl"),
+                    ttl = ttlValue,
+                    initialTtl = jsonObject.optInt("initialTtl", 3),
                     payload = jsonObject.getString("payload"),
                     timestamp = jsonObject.optLong("timestamp", System.currentTimeMillis())
                 )

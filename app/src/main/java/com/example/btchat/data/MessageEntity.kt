@@ -12,5 +12,8 @@ data class MessageEntity(
     val isFromMe: Boolean,
     val payload: String,
     val timestamp: Long,
-    val latency: Long = 0L
+    val sentTimestamp: Long = 0L,
+    val latency: Long = 0L,
+    val initialTtl: Int = 3,
+    val finalTtl: Int = 3
 )

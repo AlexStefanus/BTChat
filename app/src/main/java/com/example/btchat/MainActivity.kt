@@ -701,9 +701,10 @@ fun HomeScreen(viewModel: MeshViewModel, navController: NavController) {
                         peerItems.add(PeerItem(id = targetChatId, title = titleText, subtitle = subtitleText, device = device, isDirect = true))
                     }
 
-                    uiState.activePeers.forEach { (peerId, peerName) ->
+                    uiState.reachablePeers.forEach { peerId ->
                         if (peerId != uiState.myNodeId && !directNodeIds.contains(peerId)) {
                             val contact = uiState.contacts.find { it.nodeId == peerId }
+                            val peerName = uiState.activePeers[peerId] ?: "Node $peerId"
                             val titleText = contact?.displayName ?: peerName
                             val subtitleText = "Koneksi Mesh $peerId"
                             peerItems.add(PeerItem(id = peerId, title = titleText, subtitle = subtitleText, device = null, isDirect = false))
@@ -929,16 +930,12 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
     val displayName = contactName ?: activeName ?: (if (resolvedNodeId.length <= 8) "Node $resolvedNodeId" else resolvedNodeId)
 
     val (isDeviceReady, _) = rememberDeviceReadinessState()
-    val isTargetConnected = isDeviceReady && (
-            viewModel.isTargetConnected(targetId) || (
-                    uiState.isConnected && (
-                            targetId == "BROADCAST" ||
-                                    uiState.activePeers.containsKey(resolvedNodeId) ||
-                                    uiState.activePeers.containsKey(targetId) ||
-                                    uiState.discoveredDevices.any { it.address == targetId || uiState.macToNodeId[it.address] == resolvedNodeId }
-                            )
-                    )
-            )
+    val isTargetConnected = isDeviceReady && uiState.isConnected && (
+        targetId == "BROADCAST" ||
+            uiState.reachablePeers.contains(resolvedNodeId) ||
+            uiState.reachablePeers.contains(targetId) ||
+            viewModel.isTargetConnected(targetId)
+        )
 
     LaunchedEffect(targetId) {
         viewModel.setTargetId(targetId)
@@ -1114,12 +1111,8 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                                 bottomEnd = if (isMine) 4.dp else 16.dp
                             ),
                             color = bubbleColor,
-                            modifier = if (!isMine) {
-                                Modifier.clickable {
-                                    selectedMessageForInfoId = msg.messageId
-                                }
-                            } else {
-                                Modifier
+                            modifier = Modifier.clickable {
+                                selectedMessageForInfoId = msg.messageId
                             }
                         ) {
                             Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
@@ -1288,6 +1281,7 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                 }
             },
             text = {
+                val logDateFormat = SimpleDateFormat("dd/MM/yyyy HH:mm:ss.SSS", Locale.getDefault())
                 Column {
                     Text(
                         text = "ID Pesan: ${message.messageId}",
@@ -1295,11 +1289,31 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Waktu: ${SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()).format(Date(message.timestamp))}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    if (message.isFromMe) {
+                        val sentTimeMs = if (message.sentTimestamp > 0L) message.sentTimestamp else message.timestamp
+                        Text(
+                            text = "Waktu Dikirim: ${logDateFormat.format(Date(sentTimeMs))}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        val sentTimeMs = if (message.sentTimestamp > 0L) {
+                            message.sentTimestamp
+                        } else {
+                            (message.timestamp - message.latency).coerceAtLeast(0L)
+                        }
+                        Text(
+                            text = "Waktu Dikirim: ${logDateFormat.format(Date(sentTimeMs))}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Waktu Diterima: ${logDateFormat.format(Date(message.timestamp))}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = "Pengirim: ${if (message.isFromMe) "Perangkat Saya" else message.senderId}",
@@ -1308,10 +1322,18 @@ fun ChatScreen(viewModel: MeshViewModel, targetId: String, navController: NavCon
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Transmisi: Multi-Hop Controlled Flooding (TTL Maksimal = 3)",
+                        text = "Nilai TTL Awal = ${message.initialTtl}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (!message.isFromMe) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Nilai TTL Akhir = ${message.finalTtl}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     if (!message.isFromMe) {
                         Spacer(modifier = Modifier.height(4.dp))
                         val isCompliant = message.latency < 500
