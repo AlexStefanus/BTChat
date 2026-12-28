@@ -22,7 +22,7 @@ data class MeshUiState(
     val isServiceBound: Boolean = false,
     val isConnected: Boolean = false,
     val isScanning: Boolean = false,
-    val isDarkMode: Boolean = true,
+    val isDarkMode: Boolean = false,
     val myUsername: String = BleConnectionManager.getDefaultDeviceName(),
     val myNodeId: String = "",
     val discoveredDevices: List<BluetoothDevice> = emptyList(),
@@ -62,7 +62,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _uiState = MutableStateFlow(
         MeshUiState(
-            isDarkMode = prefs.getBoolean("is_dark_mode", true),
+            isDarkMode = prefs.getBoolean("is_dark_mode", false),
             myUsername = prefs.getString("user_display_name", null) ?: BleConnectionManager.getDefaultDeviceName(),
             activePeers = getPersistedPeerNames(application),
             macToNodeId = getPersistedMacMappings(application)
